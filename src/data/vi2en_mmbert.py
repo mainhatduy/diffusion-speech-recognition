@@ -1,0 +1,350 @@
+"""Streaming and local Parquet dataset reader for vi-to-en mmBERT diffusion training."""
+
+from __future__ import annotations
+
+import glob
+import json
+import logging
+import math
+import os
+import random
+
+import numpy as np
+import torch
+from datasets import load_dataset
+from huggingface_hub import hf_hub_download, list_repo_files
+from torch.utils.data import IterableDataset
+
+
+class StreamingVi2EnMmBertDataset(IterableDataset):
+    """Dataset reading ``vietspeech-vi2en-mmbert`` Parquet shards for training and eval.
+
+    Builds the ModernBERT prefix-fusion token layout:
+        ``[<vi_en>] [BOS] target [EOS] [buffer slots] [PAD...]``
+    where ``[buffer slots]`` are ``k ~ Uniform{0, ..., buffer_max}`` positions
+    with ``PAD`` labels that remain maskable during diffusion training.
+    """
+
+    def __init__(
+        self,
+        args,
+        hf_dataset,
+        tokenizer,
+        vi_en_token_id: int,
+        save_dtype=np.float16,
+        is_train: bool = True,
+        buffer_size: int = 1000,
+        max_samples: int | None = None,
+        use_train_buffer: bool = True,
+        train_buffer_ratio: float = 0.25,
+        train_buffer_min: int = 4,
+        seed: int = 42,
+    ) -> None:
+        """Initialize the vi-to-en mmBERT dataset.
+
+        Args:
+            args: Data configuration arguments.
+            hf_dataset: Hugging Face dataset or iterable dataset yielding Parquet rows.
+            tokenizer: Tokenizer instance (typically ``PrunedTokenizer``).
+            vi_en_token_id: Token ID for ``<vi_en>``.
+            save_dtype: Numpy dtype used to store ``embedding_bytes``.
+            is_train: Whether this split is for training (enables shuffle & buffer).
+            buffer_size: Shuffle buffer size for streaming training.
+            max_samples: Optional maximum number of samples to yield.
+            use_train_buffer: Whether to append random MASK buffer slots after EOS.
+            train_buffer_ratio: Upper-bound ratio of buffer slots to target length.
+            train_buffer_min: Minimum upper bound on buffer slots when enabled.
+            seed: Random seed for shuffling and buffer length sampling.
+        """
+        super().__init__()
+        self.args = args
+        self.hf_dataset = hf_dataset
+        self.tokenizer = tokenizer
+        self.vi_en_token_id = int(vi_en_token_id)
+        self.save_dtype = save_dtype
+        self.is_train = is_train
+        self.max_length = int(getattr(args, "max_length", 128))
+        self.buffer_size = int(buffer_size)
+        self.max_samples = max_samples
+        self.use_train_buffer = bool(use_train_buffer)
+        self.train_buffer_ratio = float(train_buffer_ratio)
+        self.train_buffer_min = int(train_buffer_min)
+        self.seed = int(seed)
+
+    def _sample_buffer_len(
+        self, target_len: int, max_room: int, rng: random.Random
+    ) -> int:
+        """Sample random training buffer length ``k ~ Uniform{0, ..., buffer_max}``."""
+        if not (self.is_train and self.use_train_buffer) or max_room <= 0:
+            return 0
+        buffer_max = max(
+            self.train_buffer_min,
+            math.ceil(self.train_buffer_ratio * target_len),
+        )
+        upper = min(buffer_max, max_room)
+        if upper <= 0:
+            return 0
+        return rng.randint(0, upper)
+
+    def _process_row(
+        self, row: dict, sample_counter: int, rng: random.Random
+    ) -> dict | None:
+        """Convert a Parquet row into model/collator tensors."""
+        embedding_bytes = row["embedding_bytes"]
+        shape = row.get("shape")
+        audio_arr = np.frombuffer(embedding_bytes, dtype=self.save_dtype)
+        if shape is not None and len(shape) > 0:
+            audio_arr = audio_arr.reshape(shape)
+        else:
+            audio_len = int(row.get("audio_length", len(audio_arr) // 768))
+            audio_arr = audio_arr.reshape(audio_len, -1)
+        audio_embeds_tensor = torch.from_numpy(audio_arr.astype(np.float32))
+
+        bos_id = self.tokenizer.bos_token_id
+        eos_id = self.tokenizer.eos_token_id
+        pad_id = self.tokenizer.pad_token_id
+
+        tgt = [int(x) for x in row.get("en_input_ids", [])]
+        if tgt and tgt[0] == bos_id:
+            tgt = tgt[1:]
+        if tgt and tgt[-1] == eos_id:
+            tgt = tgt[:-1]
+        if not tgt:
+            return None
+
+        # Layout: [<vi_en>] [BOS] target [EOS] [buffer slots]
+        src = [self.vi_en_token_id, bos_id]
+        src_length = len(src)
+        if src_length + len(tgt) + 1 > self.max_length:
+            return None
+
+        max_room = self.max_length - (src_length + len(tgt) + 1)
+        k = self._sample_buffer_len(len(tgt), max_room, rng)
+        buffer_slots = [pad_id] * k
+
+        concatenated = src + tgt + [eos_id] + buffer_slots
+        active_length = len(concatenated)
+        target_tgt = [bos_id] + tgt + [eos_id]
+
+        return {
+            "id": sample_counter,
+            "source": torch.tensor(concatenated, dtype=torch.long),
+            "target": torch.tensor(target_tgt, dtype=torch.long),
+            "src_length": src_length,
+            "active_length": active_length,
+            "precomputed_audio_embeds": audio_embeds_tensor,
+        }
+
+    def __iter__(self):
+        """Stream rows from the dataset, yielding processed samples."""
+        rng = random.Random(self.seed)
+        dataset_stream = self.hf_dataset
+        if self.is_train and self.buffer_size > 0:
+            dataset_stream = dataset_stream.shuffle(
+                buffer_size=self.buffer_size, seed=self.seed
+            )
+
+        yielded = 0
+        for sample_counter, row in enumerate(dataset_stream, 1):
+            sample = self._process_row(row, sample_counter, rng)
+            if sample is None:
+                continue
+            yield sample
+            yielded += 1
+            if self.max_samples is not None and yielded >= self.max_samples:
+                break
+
+    @staticmethod
+    def _resolve_buffer_settings(args, model_args=None) -> tuple[bool, float, int]:
+        """Resolve training buffer configuration from model/data arguments."""
+        use_buf = getattr(args, "use_train_buffer", None)
+        if use_buf is None and model_args is not None:
+            use_buf = getattr(model_args, "use_train_buffer", None)
+        if use_buf is None:
+            use_buf = True
+
+        ratio = getattr(
+            model_args if model_args is not None else args,
+            "train_buffer_ratio",
+            getattr(args, "train_buffer_ratio", 0.25),
+        )
+        min_slots = getattr(
+            model_args if model_args is not None else args,
+            "train_buffer_min",
+            getattr(args, "train_buffer_min", 4),
+        )
+        return bool(use_buf), float(ratio), int(min_slots)
+
+    @staticmethod
+    def load_data(args, tokenizer, train=True, valid=True, test=False, model_args=None):
+        """Load train/validation/test splits from local directory or HF Hub."""
+        tokenizer.model_max_length = args.max_length
+        logging.getLogger("transformers.tokenization_utils_base").setLevel(
+            logging.ERROR
+        )
+
+        vi_en_id = tokenizer.convert_tokens_to_ids("<vi_en>")
+        if vi_en_id is None or vi_en_id == tokenizer.unk_token_id:
+            raise RuntimeError("Task token '<vi_en>' was not found in tokenizer vocab.")
+
+        use_buf, buf_ratio, buf_min = (
+            StreamingVi2EnMmBertDataset._resolve_buffer_settings(args, model_args)
+        )
+        buffer_size = int(getattr(args, "streaming_buffer_size", 1000))
+        val_samples = int(getattr(args, "val_streaming_size", 500))
+        max_dataset_samples = getattr(args, "max_dataset_samples", None)
+        hf_token = getattr(args, "hf_token", None) or os.getenv("HF_TOKEN")
+
+        local_dir = getattr(args, "precomputed_data_dir", "") or ""
+        if (
+            not local_dir
+            and getattr(args, "data_path", "")
+            and os.path.exists(args.data_path)
+        ):
+            local_dir = args.data_path
+
+        save_dtype = np.float16
+        train_hf = None
+        val_hf = None
+
+        if local_dir and os.path.exists(local_dir):
+            train_files = sorted(
+                glob.glob(os.path.join(local_dir, "data", "train", "*.parquet"))
+                or glob.glob(os.path.join(local_dir, "train", "*.parquet"))
+                or glob.glob(os.path.join(local_dir, "*.parquet"))
+            )
+            val_files = sorted(
+                glob.glob(os.path.join(local_dir, "data", "validation", "*.parquet"))
+                or glob.glob(os.path.join(local_dir, "validation", "*.parquet"))
+            )
+            if not train_files:
+                raise FileNotFoundError(
+                    f"No training Parquet files found in '{local_dir}'."
+                )
+            meta_path = os.path.join(local_dir, "metadata.json")
+            if os.path.isfile(meta_path):
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                save_dtype = (
+                    np.float16
+                    if meta.get("save_dtype", "float16") == "float16"
+                    else np.float32
+                )
+            train_hf = load_dataset(
+                "parquet", data_files=train_files, streaming=True, split="train"
+            )
+            val_hf = (
+                load_dataset(
+                    "parquet", data_files=val_files, streaming=True, split="train"
+                )
+                if val_files
+                else train_hf
+            )
+        else:
+            repo_id = getattr(
+                args, "streaming_repo_id", "aiai-laboratory/vietspeech-vi2en-mmbert"
+            )
+            try:
+                meta_file = hf_hub_download(
+                    repo_id=repo_id,
+                    filename="metadata.json",
+                    repo_type="dataset",
+                    token=hf_token,
+                )
+                with open(meta_file, encoding="utf-8") as f:
+                    meta = json.load(f)
+                save_dtype = (
+                    np.float16
+                    if meta.get("save_dtype", "float16") == "float16"
+                    else np.float32
+                )
+            except Exception:  # noqa: BLE001
+                save_dtype = np.float16
+
+            repo_files = set(
+                list_repo_files(repo_id=repo_id, repo_type="dataset", token=hf_token)
+            )
+            train_data_files = sorted(
+                f"hf://datasets/{repo_id}/{f}"
+                for f in repo_files
+                if f.startswith("data/train/") and f.endswith(".parquet")
+            )
+            val_data_files = sorted(
+                f"hf://datasets/{repo_id}/{f}"
+                for f in repo_files
+                if f.startswith("data/validation/") and f.endswith(".parquet")
+            )
+            if not train_data_files:
+                train_data_files = f"hf://datasets/{repo_id}/data/train/*.parquet"
+
+            train_hf = load_dataset(
+                "parquet", data_files=train_data_files, streaming=True, split="train"
+            )
+            val_hf = (
+                load_dataset(
+                    "parquet", data_files=val_data_files, streaming=True, split="train"
+                )
+                if val_data_files
+                else train_hf
+            )
+
+        train_ds = (
+            StreamingVi2EnMmBertDataset(
+                args=args,
+                hf_dataset=train_hf,
+                tokenizer=tokenizer,
+                vi_en_token_id=vi_en_id,
+                save_dtype=save_dtype,
+                is_train=True,
+                buffer_size=buffer_size,
+                max_samples=max_dataset_samples,
+                use_train_buffer=use_buf,
+                train_buffer_ratio=buf_ratio,
+                train_buffer_min=buf_min,
+            )
+            if train
+            else None
+        )
+
+        eval_cap = (
+            min(val_samples, max_dataset_samples)
+            if max_dataset_samples is not None
+            else val_samples
+        )
+        val_ds = (
+            StreamingVi2EnMmBertDataset(
+                args=args,
+                hf_dataset=val_hf,
+                tokenizer=tokenizer,
+                vi_en_token_id=vi_en_id,
+                save_dtype=save_dtype,
+                is_train=False,
+                buffer_size=0,
+                max_samples=eval_cap,
+                use_train_buffer=False,
+                train_buffer_ratio=buf_ratio,
+                train_buffer_min=buf_min,
+            )
+            if valid
+            else None
+        )
+
+        test_ds = (
+            StreamingVi2EnMmBertDataset(
+                args=args,
+                hf_dataset=val_hf,
+                tokenizer=tokenizer,
+                vi_en_token_id=vi_en_id,
+                save_dtype=save_dtype,
+                is_train=False,
+                buffer_size=0,
+                max_samples=eval_cap,
+                use_train_buffer=False,
+                train_buffer_ratio=buf_ratio,
+                train_buffer_min=buf_min,
+            )
+            if test
+            else None
+        )
+
+        return train_ds, val_ds, test_ds

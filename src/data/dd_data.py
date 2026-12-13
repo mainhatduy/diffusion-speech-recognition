@@ -11,6 +11,7 @@ from .multitask import MultiTaskTranslatedSpeechDataset
 from .precomputed_multitask import PrecomputedMultiTaskDataset
 from .speech import SpeechDataset
 from .translated_speech import TranslatedSpeechDataset
+from .vi2en_mmbert import StreamingVi2EnMmBertDataset
 
 # Legacy placeholders to avoid breaking imports
 PairDataset = BilingualDataset
@@ -246,6 +247,24 @@ def load_data(
             datasets = MultiTaskTranslatedSpeechDataset.load_data(
                 data_args, tokenizer, train, valid, test
             )
+    elif data_args.dataset_type == "vi2en_mmbert":
+        if (
+            not hasattr(data_args, "audio_encoder_name")
+            or not data_args.audio_encoder_name
+        ):
+            data_args.audio_encoder_name = getattr(
+                model_args,
+                "audio_encoder_name",
+                "UsefulSensors/moonshine-streaming-medium",
+            )
+        datasets = StreamingVi2EnMmBertDataset.load_data(
+            data_args,
+            tokenizer,
+            train=train,
+            valid=valid,
+            test=test,
+            model_args=model_args,
+        )
     else:
         raise ValueError(
             f"Unknown or unsupported dataset type: {data_args.dataset_type}"

@@ -6,10 +6,17 @@ import os
 import torch
 import torch.distributed as dist
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model
-from transformers import AutoModelForMaskedLM, AutoTokenizer
+from transformers import (
+    AutoConfig,
+    AutoModelForMaskedLM,
+    AutoTokenizer,
+    PretrainedConfig,
+)
 from transformers.utils import logging
 
+from model.backbones import preferred_modernbert_attn_implementation
 from model.dd_model import DiscreteDiffusionXLMRModel
+from model.pruned_tokenizer import PrunedTokenizer
 
 logger = logging.get_logger(__name__)
 
@@ -83,6 +90,10 @@ def load_ckpt(model, ckpt_path, do_train=False):
             state_dict = torch.load(
                 f"{ckpt_path}/pytorch_model.bin", map_location="cpu"
             )
+        elif "model.safetensors" in files:
+            from safetensors.torch import load_file
+
+            state_dict = load_file(f"{ckpt_path}/model.safetensors", device="cpu")
         # deepspeed
         else:
             from deepspeed.utils.zero_to_fp32 import (
@@ -90,14 +101,10 @@ def load_ckpt(model, ckpt_path, do_train=False):
             )
 
             state_dict = get_fp32_state_dict_from_zero_checkpoint(ckpt_path)
-        if (
-            isinstance(model, DiscreteDiffusionXLMRModel)
-            and "model.lm_head.decoder.weight" in state_dict
-            and state_dict["model.lm_head.decoder.weight"].shape == torch.Size([0])
-        ):
-            state_dict["model.lm_head.decoder.weight"] = state_dict[
-                "model.roberta.embeddings.word_embeddings.weight"
-            ]
+        if hasattr(model, "backbone_adapter") and model.backbone_adapter is not None:
+            model.backbone_adapter.fix_tied_weights_in_state_dict(
+                state_dict, prefix="model."
+            )
 
         incompatible = model.load_state_dict(state_dict, strict=False)
         logger.info(incompatible)
@@ -141,61 +148,96 @@ TASK_SPECIAL_TOKENS = ["<vi_en>", "<vi_zh>", "<vi_ko>"] + RAINBOW_PAD_TOKENS
 def load_model_tokenizer(model_args, do_train):
     """Load pretrained backbone model and tokenizer configured with task tokens."""
     pretrained, config = model_args.pretrained, model_args.config
-    model_type = pretrained if pretrained is not None else config
-    model_type = "xlm-roberta"
-    if pretrained is not None:
-        model = {"xlm-roberta": AutoModelForMaskedLM}[model_type].from_pretrained(
-            pretrained, cache_dir=model_args.cache_dir
+    source = pretrained if pretrained is not None else config
+
+    if isinstance(source, PretrainedConfig):
+        backbone_cfg = source
+    else:
+        backbone_cfg = AutoConfig.from_pretrained(
+            source, cache_dir=model_args.cache_dir
         )
+
+    model_type = getattr(backbone_cfg, "model_type", "xlm-roberta")
+    model_kwargs = {"cache_dir": model_args.cache_dir}
+    if model_type == "modernbert":
+        model_kwargs["attn_implementation"] = preferred_modernbert_attn_implementation(
+            torch.cuda.is_available()
+        )
+
+    if pretrained is not None:
+        model = AutoModelForMaskedLM.from_pretrained(pretrained, **model_kwargs)
+    else:
+        if isinstance(config, PretrainedConfig):
+            model_kwargs.pop("cache_dir", None)
+            model = AutoModelForMaskedLM.from_config(config, **model_kwargs)
+        else:
+            model = AutoModelForMaskedLM.from_config(backbone_cfg, **model_kwargs)
+
+    tokenizer_type = getattr(model_args, "tokenizer_type", "auto")
+    if tokenizer_type == "pruned":
+        tokenizer = PrunedTokenizer.from_pretrained(
+            source, cache_dir=model_args.cache_dir
+        )
+        tokenizer.padding_side = "right"
+        if "<vi_en>" not in tokenizer.get_vocab():
+            tokenizer = PrunedTokenizer(
+                base_tokenizer=tokenizer.base_tokenizer,
+                kept_old_ids=tokenizer.kept_old_ids,
+                added_special_tokens=list(
+                    dict.fromkeys([*tokenizer.added_special_tokens, "<vi_en>"])
+                ),
+            )
+            logger.info(
+                f"[load_model_tokenizer] Added <vi_en> to pruned tokenizer "
+                f"(vocab size: {len(tokenizer)})"
+            )
+        else:
+            logger.info(
+                f"[load_model_tokenizer] Loaded PrunedTokenizer with <vi_en> "
+                f"(vocab size: {len(tokenizer)})"
+            )
+    else:
         tokenizer = AutoTokenizer.from_pretrained(
-            pretrained,
+            source,
             padding_side="right",
             use_fast=False,
             cache_dir=model_args.cache_dir,
         )
-    else:
-        model = {"xlm-roberta": AutoModelForMaskedLM}[model_type].from_config(
-            config, cache_dir=model_args.cache_dir
-        )
-        tokenizer = AutoTokenizer.from_pretrained(
-            config, padding_side="right", use_fast=False, cache_dir=model_args.cache_dir
-        )
 
-    # ---------------------------------------------------------------
-    # Permanently add the task special tokens to the tokenizer and
-    # resize model embeddings accordingly.  We do this here — before
-    # any dataset is loaded — so that:
-    #   1. The vocab size is fixed and deterministic.
-    #   2. Resuming from a checkpoint (where the tokenizer was saved
-    #      with these tokens) stays consistent.
-    #   3. Inference scripts that call load_model_tokenizer() directly
-    #      automatically get the correct vocabulary.
-    # ---------------------------------------------------------------
-    tokens_to_add = [
-        tok for tok in TASK_SPECIAL_TOKENS if tok not in tokenizer.get_vocab()
-    ]
-    if tokens_to_add:
-        num_added = tokenizer.add_special_tokens(
-            {"additional_special_tokens": tokens_to_add}
-        )
+        # ---------------------------------------------------------------
+        # Permanently add the task special tokens to the tokenizer and
+        # resize model embeddings accordingly.  We do this here — before
+        # any dataset is loaded — so that:
+        #   1. The vocab size is fixed and deterministic.
+        #   2. Resuming from a checkpoint (where the tokenizer was saved
+        #      with these tokens) stays consistent.
+        #   3. Inference scripts that call load_model_tokenizer() directly
+        #      automatically get the correct vocabulary.
+        # ---------------------------------------------------------------
+        tokens_to_add = [
+            tok for tok in TASK_SPECIAL_TOKENS if tok not in tokenizer.get_vocab()
+        ]
+        if tokens_to_add:
+            num_added = tokenizer.add_special_tokens(
+                {"additional_special_tokens": tokens_to_add}
+            )
+            logger.info(
+                f"[load_model_tokenizer] Added {num_added} task token(s) as special tokens: "
+                f"{tokens_to_add}  (new vocab size: {len(tokenizer)})"
+            )
+        else:
+            logger.info(
+                f"[load_model_tokenizer] Task tokens already in vocab: {TASK_SPECIAL_TOKENS}"
+            )
+
+    dd_model = DiscreteDiffusionXLMRModel(model_args, tokenizer, model)
+
+    # Resize model token embeddings only if vocabulary sizes differ (or non-pruned).
+    if len(tokenizer) != dd_model.backbone_adapter.vocab_size:
+        dd_model.resize_token_embeddings(len(tokenizer))
         logger.info(
-            f"[load_model_tokenizer] Added {num_added} task token(s) as special tokens: "
-            f"{tokens_to_add}  (new vocab size: {len(tokenizer)})"
+            f"[load_model_tokenizer] Model embeddings resized to vocab size: {len(tokenizer)}"
         )
-    else:
-        logger.info(
-            f"[load_model_tokenizer] Task tokens already in vocab: {TASK_SPECIAL_TOKENS}"
-        )
-
-    dd_model = {"xlm-roberta": DiscreteDiffusionXLMRModel}[model_type](
-        model_args, tokenizer, model
-    )
-
-    # Resize model token embeddings to match the updated tokenizer vocab.
-    dd_model.resize_token_embeddings(len(tokenizer))
-    logger.info(
-        f"[load_model_tokenizer] Model embeddings resized to vocab size: {len(tokenizer)}"
-    )
 
     dd_model.configure_remask_training()
     if model_args.lora and model_args.remask_training_stage != "disabled":

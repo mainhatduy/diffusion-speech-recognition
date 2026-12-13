@@ -413,9 +413,19 @@ class DiscreteDiffusionGenerator:
         # t = torch.LongTensor(
         #     [(max_step - prev_step) * (model.num_diffusion_timesteps // max_step)] * output_tokens.size(0)
         # ).to(output_tokens)
+        use_buffer = (
+            hasattr(raw_model, "_is_train_buffer_enabled")
+            and raw_model._is_train_buffer_enabled()
+        )
+        attn_mask = (
+            (partial_masks | decoder_out.non_fixed_sym_masks).int()
+            if use_buffer
+            else None
+        )
         logits = model(
             output_tokens,
             partial_masks,
+            attention_mask=attn_mask,
             audio_features=audio_features,
             audio_attention_mask=audio_attention_mask,
             precomputed_audio_embeds=precomputed_audio_embeds,
@@ -728,6 +738,17 @@ class DiscreteDiffusionGenerator:
                 break
 
         def finalized_hypos(tokens, scores, partial_mask, history=None):
+            stop_mask = (~partial_mask) & (
+                (tokens == self.eos_id) | (tokens == self.pad_id)
+            )
+            stop_positions = stop_mask.nonzero(as_tuple=True)[0]
+            if len(stop_positions) > 0:
+                first_stop = stop_positions[0].item()
+                tokens = tokens[:first_stop]
+                if scores is not None:
+                    scores = scores[:first_stop]
+                partial_mask = partial_mask[:first_stop]
+
             cutoff = (
                 tokens.ne(self.pad_id)
                 & tokens.ne(self.bos_id)

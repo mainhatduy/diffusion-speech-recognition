@@ -53,6 +53,14 @@ class DiscreteDiffusionDataCollator:
             "src_lengths": torch.tensor([len(s) for s in sources]),
             "partial_masks": partial_masks,
         }
+        if "active_length" in samples[0]:
+            active_lengths = torch.tensor(
+                [s["active_length"] for s in samples], dtype=torch.long
+            )
+            attention_mask = (position_ids < active_lengths.unsqueeze(1)).int()
+            maskable_mask = (~partial_masks) & attention_mask.bool()
+            net_input["attention_mask"] = attention_mask
+            net_input["maskable_mask"] = maskable_mask
 
         # Handle audio features if present (for speech_recognition)
         has_audio = "audio_values" in samples[0]

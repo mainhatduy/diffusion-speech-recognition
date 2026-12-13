@@ -10,6 +10,7 @@ from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 from transformers import Wav2Vec2Model
 
+from .backbones import create_backbone_adapter
 from .remasking import LearnedRemaskingMixin
 
 decoder_out_t = namedtuple(
@@ -69,6 +70,30 @@ class DiscreteDiffusionModelArguments:
     audio_fusion_strategy: str = field(
         default="prefix",
         metadata={"help": "fusion strategy: 'prefix' or 'deep_cross_attn'"},
+    )
+    tokenizer_type: str = field(
+        default="auto",
+        metadata={"help": "Tokenizer type: 'auto' or 'pruned'"},
+    )
+    use_modality_embedding: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Whether to add learned [2, hidden] modality embedding in prefix fusion."
+        },
+    )
+    use_train_buffer: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Whether to append random MASK buffer slots after EOS. Defaults to True for pruned/ModernBERT, False for legacy XLM-R."
+        },
+    )
+    train_buffer_ratio: float = field(
+        default=0.25,
+        metadata={"help": "Maximum buffer slot ratio relative to target length."},
+    )
+    train_buffer_min: int = field(
+        default=4,
+        metadata={"help": "Minimum upper bound on random buffer slots."},
     )
     # Internal switch copied from data_args in train.py.
     enable_streaming_architecture: bool = field(
@@ -156,8 +181,30 @@ class DiscreteDiffusionBase(LearnedRemaskingMixin, nn.Module):
 
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing on the underlying backbone model."""
-        assert hasattr(self, "model"), "self.model is not set"
-        self.model.gradient_checkpointing_enable()
+        if hasattr(self, "backbone_adapter") and self.backbone_adapter is not None:
+            self.backbone_adapter.gradient_checkpointing_enable()
+        else:
+            assert hasattr(self, "model"), "self.model is not set"
+            self.model.gradient_checkpointing_enable()
+
+    def _is_train_buffer_enabled(self) -> bool:
+        """Return whether random MASK buffer slots are enabled for this model."""
+        flag = getattr(self.args, "use_train_buffer", None)
+        if flag is not None:
+            return bool(flag)
+        adapter = getattr(self, "backbone_adapter", None)
+        return bool(
+            getattr(self.args, "tokenizer_type", "auto") == "pruned"
+            or (adapter is not None and adapter.model_type == "modernbert")
+        )
+
+    def _compute_buffer_length(self, given_length: int) -> int:
+        """Compute deterministic inference buffer size from target length and config."""
+        if not self._is_train_buffer_enabled():
+            return 0
+        ratio = float(getattr(self.args, "train_buffer_ratio", 0.25))
+        min_slots = int(getattr(self.args, "train_buffer_min", 4))
+        return max(min_slots, math.ceil(ratio * max(0, int(given_length))))
 
     def num_parameters(
         self, only_trainable: bool = False, exclude_shared: bool = False
@@ -246,6 +293,112 @@ class DiscreteDiffusionBase(LearnedRemaskingMixin, nn.Module):
         # TODO: Handle length predition
         if tokens is None:
             raise NotImplementedError
+        elif self._is_train_buffer_enabled():
+            if not oracle_length:
+                inputs_tokens = tokens.masked_fill(~prefix_masks, self.pad_id)
+                src_length = inputs_tokens.ne(self.pad_id).sum(dim=-1)
+                inputs_tokens = inputs_tokens[:, : src_length.max()]
+                length_logits = self.forward_length(inputs_tokens)
+                length = torch.min(
+                    length_logits.topk(length_beam, dim=-1).indices + 1,
+                    self.config.max_position_embeddings - 2 - src_length[:, None] - 1,
+                )
+                output_tokens = []
+                new_partial_masks = []
+                for i, token in enumerate(inputs_tokens):
+                    for b in range(length_beam):
+                        for _m in range(mbr):
+                            given_len = int(length[i][b].item()) + 1
+                            buf_len = self._compute_buffer_length(given_len)
+                            total_mask_len = given_len + buf_len
+                            prefix_len = int(src_length[i].item())
+                            output_tokens.append(
+                                torch.cat(
+                                    [
+                                        token[:prefix_len],
+                                        torch.full(
+                                            (total_mask_len,),
+                                            self.mask_id,
+                                            dtype=token.dtype,
+                                            device=token.device,
+                                        ),
+                                    ]
+                                )
+                            )
+                            new_partial_masks.append(
+                                torch.cat(
+                                    [
+                                        torch.ones(
+                                            prefix_len,
+                                            dtype=torch.bool,
+                                            device=token.device,
+                                        ),
+                                        torch.zeros(
+                                            total_mask_len,
+                                            dtype=torch.bool,
+                                            device=token.device,
+                                        ),
+                                    ]
+                                )
+                            )
+            else:
+                output_tokens = []
+                new_partial_masks = []
+                for i in range(tokens.size(0)):
+                    prefix_seq = tokens[i][prefix_masks[i]]
+                    given_len = int(
+                        (tokens[i].ne(self.pad_id) & ~prefix_masks[i]).sum().item()
+                    )
+                    buf_len = self._compute_buffer_length(given_len)
+                    total_mask_len = given_len + buf_len
+                    for _m in range(mbr):
+                        output_tokens.append(
+                            torch.cat(
+                                [
+                                    prefix_seq,
+                                    torch.full(
+                                        (total_mask_len,),
+                                        self.mask_id,
+                                        dtype=tokens.dtype,
+                                        device=tokens.device,
+                                    ),
+                                ]
+                            )
+                        )
+                        new_partial_masks.append(
+                            torch.cat(
+                                [
+                                    torch.ones(
+                                        prefix_seq.size(0),
+                                        dtype=torch.bool,
+                                        device=tokens.device,
+                                    ),
+                                    torch.zeros(
+                                        total_mask_len,
+                                        dtype=torch.bool,
+                                        device=tokens.device,
+                                    ),
+                                ]
+                            )
+                        )
+            output_tokens = pad_sequence(
+                output_tokens, batch_first=True, padding_value=self.pad_id
+            )
+            partial_masks = pad_sequence(
+                new_partial_masks, batch_first=True, padding_value=False
+            )
+            output_mask = output_tokens.eq(self.mask_id)
+            output_scores = torch.zeros_like(output_tokens, dtype=torch.float)
+            return partial_masks, decoder_out_t(
+                output_tokens=output_tokens,
+                output_scores=output_scores,
+                output_masks=output_mask,
+                non_fixed_sym_masks=output_mask.clone(),
+                attn=None,
+                step=0,
+                max_step=math.inf,
+                history=None,
+            )
         else:
             if not oracle_length:
                 inputs_tokens = tokens.masked_fill(~prefix_masks, self.pad_id)
@@ -329,20 +482,19 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
             model: Pretrained backbone model.
         """
         super().__init__(args, tokenizer)
-        if model.config.tie_word_embeddings:
-            model.lm_head.decoder.weight = (
-                model.roberta.embeddings.word_embeddings.weight
-            )
         self.model = model
         self.config = model.config
+        self.backbone_adapter = create_backbone_adapter(model)
+        self.backbone_adapter.tie_weights()
         if args.lora:
             self.add_fake_layer()
 
-        # Audio encoder (for speech_recognition, speech_translation and speech_translation_multitask dataset_type)
+        # Audio encoder (for speech_recognition, speech_translation, speech_translation_multitask, vi2en_mmbert)
         self.has_audio_encoder = getattr(args, "dataset_type", "bilingual") in [
             "speech_recognition",
             "speech_translation",
             "speech_translation_multitask",
+            "vi2en_mmbert",
         ]
         if self.has_audio_encoder:
             audio_encoder_name = getattr(
@@ -385,6 +537,17 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
                 self.audio_encoder.config.hidden_size
             )  # 1024 for mms-300m
             self.audio_projector = nn.Linear(audio_hidden_size, self.config.hidden_size)
+
+            audio_fusion_strategy = getattr(args, "audio_fusion_strategy", "prefix")
+            use_mod_emb = getattr(args, "use_modality_embedding", None)
+            if use_mod_emb is None:
+                use_mod_emb = self.backbone_adapter.model_type == "modernbert"
+            if audio_fusion_strategy == "prefix" and use_mod_emb:
+                self.modality_embedding = nn.Parameter(
+                    torch.randn(2, self.config.hidden_size) * 0.02
+                )
+            else:
+                self.modality_embedding = None
 
             # Streaming audio adapter (richer than simple projector: adds position embeddings + downsampling)
             if getattr(args, "enable_streaming_architecture", False):
@@ -459,6 +622,9 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
                     args, "use_confidence_calibration", False
                 )
 
+        else:
+            self.modality_embedding = None
+
         # length predictor
         self.length_trm = nn.TransformerEncoder(
             nn.TransformerEncoderLayer(
@@ -480,16 +646,11 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         # Replace RobertaLayers with CrossAttnRobertaLayer if strategy is deep_cross_attn
         audio_fusion_strategy = getattr(args, "audio_fusion_strategy", "prefix")
         if self.has_audio_encoder and audio_fusion_strategy == "deep_cross_attn":
-            try:
-                from .cross_attn_roberta import CrossAttnRobertaEncoder
-            except ImportError:
-                from cross_attn_roberta import CrossAttnRobertaEncoder
-
-            new_encoder = CrossAttnRobertaEncoder(self.config)
-            new_encoder.load_state_dict(
-                self.model.roberta.encoder.state_dict(), strict=False
-            )
-            self.model.roberta.encoder = new_encoder
+            if not hasattr(self.backbone_adapter, "enable_deep_cross_attn"):
+                raise ValueError(
+                    f"deep_cross_attn is not supported for backbone '{self.backbone_adapter.model_type}'"
+                )
+            self.backbone_adapter.enable_deep_cross_attn(self.config)
 
         # Add the streaming length predictor when the streaming architecture is enabled.
         if getattr(args, "enable_streaming_architecture", False):
@@ -505,11 +666,14 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
             # Free unused original model to save VRAM and avoid unused parameters in optimizer
             del self.model
             self.model = None
+            self.backbone_adapter = None
 
         self.init_remasker()
 
     def resize_token_embeddings(self, new_num_tokens):
         """Resize token embeddings in the underlying model and/or backbone."""
+        if self.backbone_adapter is not None:
+            return self.backbone_adapter.resize_token_embeddings(new_num_tokens)
         if self.model is not None:
             return self.model.resize_token_embeddings(new_num_tokens)
         # For streaming backbone path: resize word_embeddings and lm_head directly
@@ -549,43 +713,17 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         vocab[dictionary.pad_word] = tokenizer.pad_token_id
         vocab[dictionary.eos_word] = tokenizer.eos_token_id
         vocab[dictionary.unk_word] = tokenizer.unk_token_id
-        subdict2modeldict = {}
+        subdict2modeldict = []
         for i in range(len(dictionary)):
             token = dictionary[i]
-            subdict2modeldict[i] = vocab.get(token, tokenizer.unk_token_id)
-        ori_embedding_weight = self.model.roberta.embeddings.word_embeddings.weight
-        ori_out_linaer_weight = self.model.lm_head.decoder.weight
-        ori_out_linear_bias = self.model.lm_head.decoder.bias
-        new_embedding = torch.stack(
-            [
-                ori_embedding_weight[subdict2modeldict[i]]
-                for i in range(len(subdict2modeldict))
-            ],
-            dim=0,
+            subdict2modeldict.append(vocab.get(token, tokenizer.unk_token_id))
+        if not hasattr(self.backbone_adapter, "trim_embeddings"):
+            raise NotImplementedError(
+                f"remove_redundant_embeddings is not supported for backbone '{self.backbone_adapter.model_type}'"
+            )
+        self.backbone_adapter.trim_embeddings(
+            subdict2modeldict, padding_idx=dictionary.pad()
         )
-        new_out_linear_weight = torch.stack(
-            [
-                ori_out_linaer_weight[subdict2modeldict[i]]
-                for i in range(len(subdict2modeldict))
-            ],
-            dim=0,
-        )
-        new_out_linear_bias = torch.stack(
-            [
-                ori_out_linear_bias[subdict2modeldict[i]]
-                for i in range(len(subdict2modeldict))
-            ],
-            dim=0,
-        )
-        self.model.roberta.embeddings.word_embeddings = nn.Embedding.from_pretrained(
-            new_embedding, freeze=False, padding_idx=dictionary.pad()
-        )
-        new_out_linear = nn.Linear(
-            new_out_linear_weight.size(0), new_out_linear_weight.size(1)
-        )
-        new_out_linear.weight.data = new_out_linear_weight
-        new_out_linear.bias.data = new_out_linear_bias
-        self.model.lm_head.decoder = new_out_linear
 
         self.mask_id = dictionary.mask_index
         self.bos_id = dictionary.bos()
@@ -602,9 +740,7 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         Returns:
             Logits tensor over vocabulary.
         """
-        features = self.model.lm_head.dense(features)
-        features = self.model.lm_head.layer_norm(torch.nn.functional.gelu(features))
-        return self.model.lm_head.decoder(features)
+        return self.backbone_adapter.lm_head(features)
 
     def forward_length(self, input_ids):
         """Predict length distribution logits for target sequence.
@@ -617,7 +753,10 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         """
         attention_mask = input_ids.ne(self.pad_id).int()
         with torch.no_grad():
-            _feature = self.model.roberta(input_ids, attention_mask=attention_mask)[0]
+            _embeds = self.backbone_adapter.embed_tokens(input_ids)
+            _feature = self.backbone_adapter.encode(
+                _embeds, attention_mask=attention_mask
+            )
         feature = self.length_trm(
             _feature, src_key_padding_mask=(1 - attention_mask).bool()
         )
@@ -728,14 +867,8 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
             logits = logits[loss_mask] if loss_mask is not None else logits
             return logits
 
-        # Build full embeddings first (word + position + token type + LayerNorm + dropout)
-        embeddings = self.model.roberta.embeddings(
-            input_ids=input_ids,
-            position_ids=None,
-            token_type_ids=None,
-            inputs_embeds=None,
-            past_key_values_length=0,
-        )
+        # Build text embeddings via backbone adapter
+        embeddings = self.backbone_adapter.embed_tokens(input_ids)
 
         # a trick to avoid the confliction between peft's LoRA implemention and gradient checkpointing
         if (
@@ -813,31 +946,20 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
 
         if audio_fusion_strategy == "deep_cross_attn":
             # For Deep Fusion, do not concatenate audio embeds to embeddings.
-            combined_attention_mask = attention_mask
-
-            # Convert 2D mask using _create_attention_masks
-            attention_mask_converted, _ = self.model.roberta._create_attention_masks(
-                attention_mask=combined_attention_mask,
-                encoder_attention_mask=None,
-                embedding_output=embeddings,
-                encoder_hidden_states=None,
-                past_key_values=None,
-            )
-
-            # Call the encoder directly, passing audio hidden states and padding mask
-            encoder_outputs = self.model.roberta.encoder(
+            outputs = self.backbone_adapter.encode(
                 embeddings,
-                attention_mask=attention_mask_converted,
+                attention_mask=attention_mask,
                 encoder_hidden_states=audio_embeds,
                 encoder_attention_mask=audio_attn,
-                past_key_values=None,
-                use_cache=False,
-                position_ids=None,
             )
-            outputs = encoder_outputs.last_hidden_state
         else:
-            # Legacy prefix strategy: concatenate audio and text embeddings
+            # Prefix strategy: add modality embeddings (if configured) and concatenate audio + text
+            if getattr(self, "modality_embedding", None) is not None:
+                embeddings = embeddings + self.modality_embedding[1]
+
             if T_audio > 0 and audio_embeds is not None and audio_attn is not None:
+                if getattr(self, "modality_embedding", None) is not None:
+                    audio_embeds = audio_embeds + self.modality_embedding[0]
                 embeddings = torch.cat([audio_embeds, embeddings], dim=1)
                 combined_attention_mask = torch.cat([audio_attn, attention_mask], dim=1)
             else:
@@ -853,15 +975,7 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
                             "Warning: prefix_lm attention strategy is not fully supported with audio input. Falling back to full attention."
                         )
                         self._warned_prefix_lm = True
-                    attention_mask_converted, _ = (
-                        self.model.roberta._create_attention_masks(
-                            attention_mask=combined_attention_mask,
-                            encoder_attention_mask=None,
-                            embedding_output=embeddings,
-                            encoder_hidden_states=None,
-                            past_key_values=None,
-                        )
-                    )
+                    encode_mask = combined_attention_mask
                 else:
                     ext_partial_mask = partial_mask.float()
                     ext_partial_mask = torch.bmm(
@@ -871,42 +985,16 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
                         1, attention_mask.size(-1), 1
                     )
                     ext_mask[partial_mask] = ext_partial_mask[partial_mask]
-
-                    # Convert 3D mask using _create_attention_masks
-                    attention_mask_converted, _ = (
-                        self.model.roberta._create_attention_masks(
-                            attention_mask=ext_mask,
-                            encoder_attention_mask=None,
-                            embedding_output=embeddings,
-                            encoder_hidden_states=None,
-                            past_key_values=None,
-                        )
-                    )
+                    encode_mask = ext_mask
             else:
-                # Convert 2D mask using _create_attention_masks
-                attention_mask_converted, _ = (
-                    self.model.roberta._create_attention_masks(
-                        attention_mask=combined_attention_mask,
-                        encoder_attention_mask=None,
-                        embedding_output=embeddings,
-                        encoder_hidden_states=None,
-                        past_key_values=None,
-                    )
-                )
+                encode_mask = combined_attention_mask
 
-            # Call the encoder directly, bypassing self.model.roberta's embedding layer (which would double-embed)
-            encoder_outputs = self.model.roberta.encoder(
+            outputs = self.backbone_adapter.encode(
                 embeddings,
-                attention_mask=attention_mask_converted,
-                encoder_hidden_states=None,
-                encoder_attention_mask=None,
-                past_key_values=None,
-                use_cache=False,
-                position_ids=None,
+                attention_mask=encode_mask,
             )
-            outputs = encoder_outputs.last_hidden_state
 
-            # Extract the text portion of the encoder outputs
+            # Extract the text portion of the encoder outputs before the LM head
             if T_audio > 0:
                 outputs = outputs[:, T_audio:]
 
@@ -917,4 +1005,4 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         outputs = outputs[loss_mask] if loss_mask is not None else outputs
         if remask_only:
             return self.remask_head(outputs).squeeze(-1)
-        return self.model.lm_head(outputs)
+        return self.backbone_adapter.lm_head(outputs)

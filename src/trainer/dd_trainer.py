@@ -423,9 +423,16 @@ class DiscreteDiffusionTrainer(Trainer):
                 dtype=torch.long,
             ).chunk(2)
 
-        maskable_mask = ~partial_masks
-        if not self.args.mask_on_paddings:
-            maskable_mask = maskable_mask & target.ne(self.generator.pad_id)
+        if "maskable_mask" in inputs["net_input"]:
+            maskable_mask = inputs["net_input"]["maskable_mask"].bool()
+            if self.args.mask_on_source:
+                maskable_mask = maskable_mask | partial_masks
+            if self.args.mask_on_paddings:
+                maskable_mask = ~partial_masks
+        else:
+            maskable_mask = ~partial_masks
+            if not self.args.mask_on_paddings:
+                maskable_mask = maskable_mask & target.ne(self.generator.pad_id)
         x_t, t, loss_mask = list(
             raw_model.q_sample_coupled(
                 target, t1, t2, maskable_mask=maskable_mask
@@ -451,7 +458,12 @@ class DiscreteDiffusionTrainer(Trainer):
         if precomputed_audio_mask is not None:
             precomputed_audio_mask = precomputed_audio_mask.repeat(2, 1)
 
-        attention_mask = torch.ones_like(x_t) if self.args.mask_on_paddings else None
+        if self.args.mask_on_paddings:
+            attention_mask = torch.ones_like(x_t)
+        elif "attention_mask" in inputs["net_input"]:
+            attention_mask = inputs["net_input"]["attention_mask"].repeat(2, 1)
+        else:
+            attention_mask = None
         logits = model(
             x_t,
             partial_masks,

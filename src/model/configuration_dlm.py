@@ -28,6 +28,11 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         argmax_decoding=True,  # Default to True for deterministic inference
         pretrained_audio_encoder=False,
         audio_fusion_strategy="prefix",
+        tokenizer_type="auto",
+        use_modality_embedding=None,
+        use_train_buffer=False,
+        train_buffer_ratio=0.25,
+        train_buffer_min=4,
         # === Streaming-specific fields ===
         num_ergodic_layers=6,
         ergodic_window_left=64,
@@ -76,6 +81,11 @@ class DiscreteDiffusionConfig(PretrainedConfig):
             argmax_decoding: Whether to use argmax decoding.
             pretrained_audio_encoder: Whether audio encoder is pretrained.
             audio_fusion_strategy: Strategy for audio conditioning fusion.
+            tokenizer_type: Tokenizer type ('auto' or 'pruned').
+            use_modality_embedding: Whether to add learned [2, hidden] modality embedding.
+            use_train_buffer: Whether to use random MASK buffer slots after EOS.
+            train_buffer_ratio: Maximum buffer length ratio relative to target length.
+            train_buffer_min: Minimum upper bound on buffer slots when enabled.
             num_ergodic_layers: Number of ergodic layers in streaming backbone.
             ergodic_window_left: Left context window for ergodic attention.
             ergodic_window_right: Right context window for ergodic attention.
@@ -125,6 +135,11 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         self.argmax_decoding = argmax_decoding
         self.pretrained_audio_encoder = pretrained_audio_encoder
         self.audio_fusion_strategy = audio_fusion_strategy
+        self.tokenizer_type = tokenizer_type
+        self.use_modality_embedding = use_modality_embedding
+        self.use_train_buffer = use_train_buffer
+        self.train_buffer_ratio = train_buffer_ratio
+        self.train_buffer_min = train_buffer_min
 
         # Streaming fields
         self.num_ergodic_layers = num_ergodic_layers
@@ -169,3 +184,4 @@ class DiscreteDiffusionConfig(PretrainedConfig):
             "max_position_embeddings", 514
         )
         self.tie_word_embeddings = self.backbone_config.get("tie_word_embeddings", True)
+        self.vocab_size = self.backbone_config.get("vocab_size", 250002)

@@ -3,6 +3,14 @@
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
+
+
+def _round_up_to_multiple(length: int, multiple: int) -> int:
+    """Round ``length`` up to the nearest multiple of ``multiple``."""
+    if multiple <= 1:
+        return length
+    return ((length + multiple - 1) // multiple) * multiple
 
 
 @dataclass
@@ -12,6 +20,19 @@ class DiscreteDiffusionDataCollator:
     bos_id: int
     eos_id: int
     pad_id: int
+    audio_pad_multiple: int = 1
+    text_pad_multiple: int = 1
+
+    def __post_init__(self) -> None:
+        """Validate padding multiple arguments."""
+        if self.audio_pad_multiple < 1:
+            raise ValueError(
+                f"audio_pad_multiple must be >= 1, got {self.audio_pad_multiple}"
+            )
+        if self.text_pad_multiple < 1:
+            raise ValueError(
+                f"text_pad_multiple must be >= 1, got {self.text_pad_multiple}"
+            )
 
     def __call__(self, samples):
         """Collate and pad batch samples into net_input dictionary."""
@@ -33,6 +54,16 @@ class DiscreteDiffusionDataCollator:
         source_padded = torch.nn.utils.rnn.pad_sequence(
             sources, batch_first=True, padding_value=self.pad_id
         )
+        if self.text_pad_multiple > 1:
+            padded_seq_len = _round_up_to_multiple(
+                source_padded.size(1), self.text_pad_multiple
+            )
+            if padded_seq_len > source_padded.size(1):
+                source_padded = F.pad(
+                    source_padded,
+                    (0, padded_seq_len - source_padded.size(1)),
+                    value=self.pad_id,
+                )
         target_padded = torch.nn.utils.rnn.pad_sequence(
             targets, batch_first=True, padding_value=self.pad_id
         )
@@ -76,7 +107,9 @@ class DiscreteDiffusionDataCollator:
         if has_precomputed:
             # Pre-computed audio embeddings: 2D tensors (T_frames, D_audio)
             embeds_list = [s["precomputed_audio_embeds"] for s in samples]
-            max_T = max(e.size(0) for e in embeds_list)
+            max_T = _round_up_to_multiple(
+                max(e.size(0) for e in embeds_list), self.audio_pad_multiple
+            )
             D = embeds_list[0].size(1)
             padded_embeds = torch.zeros(batch_size, max_T, D)
             embed_mask = torch.zeros(batch_size, max_T, dtype=torch.long)

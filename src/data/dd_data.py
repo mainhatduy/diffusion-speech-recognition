@@ -160,6 +160,18 @@ class DiscreteDiffusionDataArguments:
             "help": "Number of batches buffered per length-grouped sorting pool."
         },
     )
+    audio_pad_multiple: int = field(
+        default=1,
+        metadata={
+            "help": "Pad precomputed audio frame sequences to a multiple of this value."
+        },
+    )
+    text_pad_multiple: int = field(
+        default=1,
+        metadata={
+            "help": "Pad concatenated text sequences to a multiple of this value."
+        },
+    )
 
 
 def load_data(
@@ -323,6 +335,8 @@ def load_data(
             bos_id=tokenizer.bos_token_id,
             eos_id=tokenizer.eos_token_id,
             pad_id=tokenizer.pad_token_id,
+            audio_pad_multiple=int(getattr(data_args, "audio_pad_multiple", 1)),
+            text_pad_multiple=int(getattr(data_args, "text_pad_multiple", 1)),
         )
 
     return datasets, collator

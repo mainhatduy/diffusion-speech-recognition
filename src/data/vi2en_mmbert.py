@@ -104,12 +104,21 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         embedding_bytes = row["embedding_bytes"]
         shape = row.get("shape")
         audio_arr = np.frombuffer(embedding_bytes, dtype=self.save_dtype)
+        if audio_arr.size == 0:
+            return None
         if shape is not None and len(shape) > 0:
             audio_arr = audio_arr.reshape(shape)
         else:
             audio_len = int(row.get("audio_length", len(audio_arr) // 768))
+            if audio_len <= 0:
+                return None
             audio_arr = audio_arr.reshape(audio_len, -1)
-        audio_embeds_tensor = torch.from_numpy(audio_arr.astype(np.float32))
+        if audio_arr.ndim != 2 or audio_arr.shape[0] <= 0 or audio_arr.shape[1] <= 0:
+            return None
+        audio_f32 = audio_arr.astype(np.float32)
+        if not np.isfinite(audio_f32).all():
+            return None
+        audio_embeds_tensor = torch.from_numpy(audio_f32)
 
         bos_id = self.tokenizer.bos_token_id
         eos_id = self.tokenizer.eos_token_id

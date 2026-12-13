@@ -376,6 +376,11 @@ def load_model_and_tokenizer(
         if not k.startswith("_")
         and k not in ("model_type", "transformers_version", "auto_map")
     }
+    # Raw-audio evaluation always requires the audio encoder module to be loaded.
+    if not filtered_config.get("load_audio_encoder", True):
+        filtered_config["load_audio_encoder"] = True
+        if not filtered_config.get("pretrained_audio_encoder", False):
+            filtered_config["pretrained_audio_encoder"] = True
     config = DiscreteDiffusionConfig(**filtered_config)
 
     is_pruned = (

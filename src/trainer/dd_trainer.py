@@ -4,6 +4,7 @@ import json
 import math
 import os
 import threading
+import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -56,6 +57,12 @@ class DiscreteDiffusionArguments(TrainingArguments):
     mask_on_paddings: bool = field(
         default=False, metadata={"help": "whether apply masking on paddings"}
     )
+    normalize_diffusion_loss: bool = field(
+        default=False,
+        metadata={
+            "help": "Divide diffusion timestep loss weight by num_diffusion_timesteps so loss is on ~cross-entropy scale."
+        },
+    )
 
 
 @dataclass
@@ -85,6 +92,12 @@ class DiscreteDiffusionTrainingArguments(DiscreteDiffusionArguments):
         default=0.97,
         metadata={
             "help": "Target fraction of dev samples with canvas_len >= en_token_count + 1."
+        },
+    )
+    audio_lr_multiplier: float = field(
+        default=1.0,
+        metadata={
+            "help": "Learning rate multiplier applied to audio_projector and modality_embedding parameters."
         },
     )
     wandb_project: str = field(
@@ -283,9 +296,209 @@ class DiscreteDiffusionTrainer(Trainer):
         )
         self.generator = generator
         self.eval_compute_loss = True
+        self._consecutive_nonfinite_steps = 0
+        self._max_consecutive_nonfinite_steps = 5
+        if self.optimizer is not None:
+            self._wrap_optimizer_with_nan_guard()
         if getattr(self.args, "push_to_hub", False):
             self.add_callback(HuggingFacePushCallback(self))
         # self.dictionary = generator.dictionary
+
+    @staticmethod
+    def _has_nonfinite_grads(optimizer: torch.optim.Optimizer) -> bool:
+        """Return True if any parameter gradient in ``optimizer`` contains NaN or Inf."""
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                if param.grad is not None and not torch.isfinite(param.grad).all():
+                    return True
+        return False
+
+    def _wrap_optimizer_with_nan_guard(self) -> None:
+        """Wrap ``self.optimizer.step`` to skip non-finite gradient updates."""
+        if self.optimizer is None or getattr(
+            self.optimizer, "_diffspeech_nan_guarded", False
+        ):
+            return
+        optimizer = self.optimizer
+        orig_step = optimizer.step
+
+        def _guarded_step(opt_self, *args, **kwargs):
+            if self._has_nonfinite_grads(opt_self):
+                self._consecutive_nonfinite_steps += 1
+                opt_self.zero_grad(set_to_none=True)
+                step_num = getattr(getattr(self, "state", None), "global_step", "?")
+                print(
+                    f"[DiscreteDiffusionTrainer] Skipping optimizer.step() at step "
+                    f"{step_num} due to non-finite gradients "
+                    f"({self._consecutive_nonfinite_steps}/"
+                    f"{self._max_consecutive_nonfinite_steps} consecutive).",
+                    flush=True,
+                )
+                if (
+                    self._consecutive_nonfinite_steps
+                    > self._max_consecutive_nonfinite_steps
+                ):
+                    raise RuntimeError(
+                        f"Aborting training: {self._consecutive_nonfinite_steps} "
+                        "consecutive steps had non-finite gradients."
+                    )
+                return None
+            self._consecutive_nonfinite_steps = 0
+            return orig_step(*args, **kwargs)
+
+        optimizer.step = types.MethodType(_guarded_step, optimizer)
+        optimizer._diffspeech_nan_guarded = True
+
+    @staticmethod
+    def _is_audio_bridge_param(name: str) -> bool:
+        """Return True when ``name`` belongs to ``audio_projector`` or ``modality_embedding``."""
+        parts = name.split(".")
+        return "audio_projector" in parts or "modality_embedding" in parts
+
+    def create_optimizer(self, model=None):
+        """Build optimizer with decay/no-decay groups and differential audio-bridge LR.
+
+        Excludes bias and LayerNorm/norm parameters from weight decay via
+        ``get_decay_parameter_names``, and scales learning rate by
+        ``args.audio_lr_multiplier`` for ``audio_projector`` and
+        ``modality_embedding`` parameters.
+
+        Args:
+            model: Optional model override passed by Hugging Face Trainer.
+
+        Returns:
+            Configured PyTorch optimizer instance.
+        """
+        if self.optimizer is not None:
+            return self.optimizer
+
+        opt_model = self.model if model is None else model
+        decay_parameters = set(self.get_decay_parameter_names(opt_model))
+        base_lr = float(self.args.learning_rate)
+        weight_decay = float(self.args.weight_decay)
+        audio_mult = float(getattr(self.args, "audio_lr_multiplier", 1.0))
+
+        backbone_decay: list[torch.nn.Parameter] = []
+        backbone_no_decay: list[torch.nn.Parameter] = []
+        audio_decay: list[torch.nn.Parameter] = []
+        audio_no_decay: list[torch.nn.Parameter] = []
+
+        for name, param in opt_model.named_parameters():
+            if not param.requires_grad:
+                continue
+            is_decay = name in decay_parameters
+            if self._is_audio_bridge_param(name):
+                if is_decay:
+                    audio_decay.append(param)
+                else:
+                    audio_no_decay.append(param)
+            else:
+                if is_decay:
+                    backbone_decay.append(param)
+                else:
+                    backbone_no_decay.append(param)
+
+        if audio_mult == 1.0:
+            candidate_groups = [
+                (
+                    {
+                        "params": backbone_decay + audio_decay,
+                        "weight_decay": weight_decay,
+                        "lr": base_lr,
+                    },
+                    False,
+                ),
+                (
+                    {
+                        "params": backbone_no_decay + audio_no_decay,
+                        "weight_decay": 0.0,
+                        "lr": base_lr,
+                    },
+                    False,
+                ),
+            ]
+        else:
+            candidate_groups = [
+                (
+                    {
+                        "params": backbone_decay,
+                        "weight_decay": weight_decay,
+                        "lr": base_lr,
+                    },
+                    False,
+                ),
+                (
+                    {
+                        "params": backbone_no_decay,
+                        "weight_decay": 0.0,
+                        "lr": base_lr,
+                    },
+                    False,
+                ),
+                (
+                    {
+                        "params": audio_decay,
+                        "weight_decay": weight_decay,
+                        "lr": base_lr * audio_mult,
+                    },
+                    True,
+                ),
+                (
+                    {
+                        "params": audio_no_decay,
+                        "weight_decay": 0.0,
+                        "lr": base_lr * audio_mult,
+                    },
+                    True,
+                ),
+            ]
+        non_empty = [(g, is_aud) for g, is_aud in candidate_groups if g["params"]]
+        optimizer_grouped_parameters = [g for g, _ in non_empty]
+        self._group_is_audio_bridge = [is_aud for _, is_aud in non_empty]
+
+        if self.optimizer_cls_and_kwargs is not None:
+            optimizer_cls, optimizer_kwargs = self.optimizer_cls_and_kwargs
+        else:
+            optimizer_cls, optimizer_kwargs = self.get_optimizer_cls_and_kwargs(
+                self.args, opt_model
+            )
+
+        kwargs = dict(optimizer_kwargs)
+        for key in ("params", "model", "optimizer_dict"):
+            if key in kwargs:
+                optimizer_grouped_parameters = kwargs.pop(key)
+
+        self.optimizer = optimizer_cls(optimizer_grouped_parameters, **kwargs)
+        self._wrap_optimizer_with_nan_guard()
+        return self.optimizer
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        """Load optimizer/scheduler state and rescale LR groups if config LR changed."""
+        super()._load_optimizer_and_scheduler(checkpoint)
+        if self.optimizer is None or not hasattr(self, "_group_is_audio_bridge"):
+            return
+        base_lr = float(self.args.learning_rate)
+        audio_mult = float(getattr(self.args, "audio_lr_multiplier", 1.0))
+        new_base_lrs: list[float] = []
+        for idx, group in enumerate(self.optimizer.param_groups):
+            is_audio = (
+                self._group_is_audio_bridge[idx]
+                if idx < len(self._group_is_audio_bridge)
+                else False
+            )
+            target_base_lr = base_lr * audio_mult if is_audio else base_lr
+            old_base_lr = float(group.get("initial_lr", target_base_lr))
+            if old_base_lr > 0 and abs(old_base_lr - target_base_lr) > 1e-12:
+                scale = target_base_lr / old_base_lr
+                group["lr"] = float(group["lr"]) * scale
+                group["initial_lr"] = target_base_lr
+            new_base_lrs.append(target_base_lr)
+        if self.lr_scheduler is not None and hasattr(self.lr_scheduler, "base_lrs"):
+            self.lr_scheduler.base_lrs = new_base_lrs
+            if hasattr(self.lr_scheduler, "_last_lr"):
+                self.lr_scheduler._last_lr = [
+                    float(g["lr"]) for g in self.optimizer.param_groups
+                ]
 
     def get_token_batched_dataloader(self, dataset, train=False):
         """Build a DataLoader batched dynamically by token count.
@@ -501,6 +714,9 @@ class DiscreteDiffusionTrainer(Trainer):
             ),  # num_timesteps * (1 - (t-1)/num_timesteps)
             "constant": num_timesteps,
         }[self.args.weighting][:, None].float()
+        normalize_loss = bool(getattr(self.args, "normalize_diffusion_loss", False))
+        if normalize_loss:
+            weight = weight / float(num_timesteps)
         weight = weight.expand(loss_mask.size())[loss_mask]
         # cnt_weight = loss_mask.sum(-1)[:, None].expand(loss_mask.size())[loss_mask]
         # cnt_weight = x_t.size(-1)
@@ -508,20 +724,25 @@ class DiscreteDiffusionTrainer(Trainer):
             maskable_mask.repeat(2, 1)
             .sum(dim=-1)[:, None]
             .expand(loss_mask.size())[loss_mask]
+            .clamp(min=1)
         )
-        ce = F.cross_entropy(
-            logits, target[loss_mask], reduction="none"
-        ).float()  # num_masked samples
-        ce = (ce * weight / cnt_weight).sum() / x_t.size(0)
-        # /  mean_ds(ce.mean(-1) * weight * num_timesteps)
-        ls = self.args.label_smoothing_factor
-        if ls > 0:
-            logit_loss = -F.log_softmax(logits, dim=-1).mean(dim=-1).float()
-            logit_loss = num_timesteps * (logit_loss / cnt_weight).sum() / x_t.size(0)
-
-            diffusion_loss = (1 - ls) * ce + ls * logit_loss
+        if not loss_mask.any():
+            diffusion_loss = logits.sum() * 0.0
         else:
-            diffusion_loss = ce
+            ce = F.cross_entropy(
+                logits, target[loss_mask], reduction="none"
+            ).float()  # num_masked samples
+            ce = (ce * weight / cnt_weight).sum() / x_t.size(0)
+            # /  mean_ds(ce.mean(-1) * weight * num_timesteps)
+            ls = self.args.label_smoothing_factor
+            if ls > 0:
+                logit_loss = -F.log_softmax(logits, dim=-1).mean(dim=-1).float()
+                ls_scale = 1.0 if normalize_loss else num_timesteps
+                logit_loss = ls_scale * (logit_loss / cnt_weight).sum() / x_t.size(0)
+
+                diffusion_loss = (1 - ls) * ce + ls * logit_loss
+            else:
+                diffusion_loss = ce
         if remask_output is not None:
             diffusion_loss = diffusion_loss + remask_output["loss"]
         return (diffusion_loss, logits) if return_outputs else diffusion_loss
@@ -629,9 +850,11 @@ class DiscreteDiffusionTrainer(Trainer):
         torch.save(self.args, os.path.join(output_dir, "training_args.bin"))
 
         raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+        raw_args = getattr(raw_model, "args", None)
         if not isinstance(raw_model, PreTrainedModel) and (
-            getattr(getattr(raw_model, "args", None), "length_mode", "legacy")
-            == "syllable"
+            getattr(raw_args, "length_mode", "legacy") == "syllable"
+            or getattr(raw_args, "tokenizer_type", "auto") == "pruned"
+            or getattr(raw_args, "dataset_type", "") == "vi2en_mmbert"
         ):
             _save_xlmr_checkpoint_config(raw_model, output_dir, self.args)
 
@@ -1808,7 +2031,7 @@ def _save_xlmr_checkpoint_config(
         use_train_buffer=getattr(model_args, "use_train_buffer", True),
         train_buffer_ratio=getattr(model_args, "train_buffer_ratio", 0.25),
         train_buffer_min=getattr(model_args, "train_buffer_min", 4),
-        length_mode=getattr(model_args, "length_mode", "syllable"),
+        length_mode=getattr(model_args, "length_mode", "legacy"),
         max_syllables=getattr(model_args, "max_syllables", 128),
         max_target_len=max_tgt,
         syllable_length_nhead=getattr(model_args, "syllable_length_nhead", 4),
@@ -1816,6 +2039,12 @@ def _save_xlmr_checkpoint_config(
         infer_buffer_ratio=ratio,
         infer_buffer_min=buf_min,
         length_coverage_target=cov_target,
+        skip_legacy_length_head=(
+            bool(getattr(model_args, "skip_legacy_length_head", False))
+            and not bool(getattr(model_args, "train_length", False))
+        ),
+        load_audio_encoder=getattr(model_args, "load_audio_encoder", True),
+        audio_hidden_size=getattr(model_args, "audio_hidden_size", None),
         dataset_type=getattr(model_args, "dataset_type", "vi2en_mmbert"),
         audio_encoder_name=getattr(
             model_args,

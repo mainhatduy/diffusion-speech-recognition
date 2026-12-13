@@ -138,6 +138,7 @@ def main():
         model_args.enable_streaming_architecture = (
             data_args.enable_streaming_architecture
         )
+    model_args.train_length = bool(getattr(train_args, "train_length", False))
     if getattr(gen_args, "infer_buffer_ratio", None) is not None:
         model_args.infer_buffer_ratio = gen_args.infer_buffer_ratio
     if getattr(gen_args, "infer_buffer_min", None) is not None:
@@ -189,6 +190,7 @@ def main():
         eval_dataset=valid_set,
         generator=generator,
         data_collator=collator,
+        tokenizer=tokenizer,
         compute_metrics=metric,
     )
     # Save tokenizer alongside the model so that the task special tokens

@@ -41,6 +41,9 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         infer_buffer_ratio=0.1,
         infer_buffer_min=2,
         length_coverage_target=0.97,
+        skip_legacy_length_head=False,
+        load_audio_encoder=True,
+        audio_hidden_size=None,
         # === Streaming-specific fields ===
         num_ergodic_layers=6,
         ergodic_window_left=64,
@@ -102,6 +105,9 @@ class DiscreteDiffusionConfig(PretrainedConfig):
             infer_buffer_ratio: Multiplicative inference canvas buffer ratio.
             infer_buffer_min: Additive minimum inference canvas buffer slots.
             length_coverage_target: Coverage target used for dev buffer calibration.
+            skip_legacy_length_head: Whether to omit legacy ``length_trm`` and ``length_predictor`` modules.
+            load_audio_encoder: Whether to load the audio encoder (set False for precomputed-only training).
+            audio_hidden_size: Hidden dimension of precomputed audio embeddings when ``load_audio_encoder`` is False.
             num_ergodic_layers: Number of ergodic layers in streaming backbone.
             ergodic_window_left: Left context window for ergodic attention.
             ergodic_window_right: Right context window for ergodic attention.
@@ -164,6 +170,9 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         self.infer_buffer_ratio = infer_buffer_ratio
         self.infer_buffer_min = infer_buffer_min
         self.length_coverage_target = length_coverage_target
+        self.skip_legacy_length_head = skip_legacy_length_head
+        self.load_audio_encoder = load_audio_encoder
+        self.audio_hidden_size = audio_hidden_size
 
         # Streaming fields
         self.num_ergodic_layers = num_ergodic_layers

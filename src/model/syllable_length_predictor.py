@@ -500,6 +500,12 @@ def project_audio_for_length(
         return audio_embeds, audio_mask
 
     if audio_features is not None:
+        if getattr(model, "audio_encoder", None) is None:
+            raise RuntimeError(
+                "Raw audio_features were passed at runtime, but audio_encoder is "
+                "not loaded (load_audio_encoder=False). Pass precomputed_audio_embeds "
+                "or set load_audio_encoder=True."
+            )
         enc_param = next(model.audio_encoder.parameters(), None)
         enc_device = enc_param.device if enc_param is not None else proj_weight.device
         enc_dtype = enc_param.dtype if enc_param is not None else proj_weight.dtype

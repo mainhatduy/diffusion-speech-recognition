@@ -165,6 +165,7 @@ models/*.pth
 models/*.ckpt
 checkpoints/
 logs/
+.log/
 tb_logs/
 runs/
 outputs/

@@ -53,7 +53,7 @@ uv run python scripts/data-preprocess/convert_npy_to_parquet.py
 ---
 
 ### 5. `extract_validation.py`
-Used to extract the validation split from the original `aiai-laboratory/vietspeech-train-translated` dataset using the same split configuration as in the training phase (shuffle seed=42, test_size=0.01). This validation set contains full labels for all 4 languages (Vietnamese, English, Chinese, Korean) with matching IDs. The result is saved as a Parquet file and can optionally be uploaded directly to Hugging Face.
+Used to extract the validation split from the legacy `aiai-laboratory/vietspeech-train-translated` dataset using the same split configuration as in the training phase (shuffle seed=42, test_size=0.01). The current script preserves the legacy 4-language columns (Vietnamese, English, Chinese, Korean) with matching IDs. The result is saved as a Parquet file and can optionally be uploaded directly to Hugging Face.
 
 **Usage:**
 ```bash
@@ -69,25 +69,6 @@ uv run python scripts/data-preprocess/extract_validation.py \
 > [!IMPORTANT]
 > You must configure `HF_TOKEN` in your `.env` file or environment variables to download the raw dataset and upload the resulting file to the Hugging Face Hub.
 
-### 6. `prepare_feasibility_cn_en.py`
+### 6. `prepare_feasibility_cn_en.py` *(Legacy / Out of Scope)*
 
-Downloads the pinned CoVoST2 Chinese → English mirror, checks all filenames,
-translations, and split assignments against the official CoVoST2 TSV, and converts
-audio to mono 16 kHz PCM_16 WAV. The output columns are `id`, `chinese`, `english`,
-`audio`, and `client_id`; `id` equals `audio.path`. Every audio sample is checked
-with the project's WAV decoder. Official splits are preserved: 7,085 train,
-4,843 validation, and 4,898 test examples.
-
-```bash
-uv run python scripts/data-preprocess/prepare_feasibility_cn_en.py --upload
-```
-
-The default destination is `aiai-laboratory/feasibility-cn-en`. The script reads
-`HF_TOKEN` from `.env`. Omit `--upload` for local preparation only, or use
-`--skip-download` to rebuild from already downloaded source files.
-
-Local files are stored under `data/feasibility-cn-en/`: `source/` contains the
-original mirror and official TSV, `clips/` contains WAV files, and `hub/` contains
-self-contained Parquet shards, the dataset card, and a validation report with
-SHA-256 hashes. Existing training loaders still hardcode VietSpeech repositories
-and Vietnamese task tokens and need adaptation for Chinese → English training.
+Downloads a pinned CoVoST2 Chinese → English mirror and converts audio to mono 16 kHz PCM_16 WAV. This script is unrelated to the current offline `en -> vi` and `vi -> en` speech translation goal and is left in place only pending code cleanup.

@@ -2,6 +2,15 @@
 
 Follow these project rules, skills, and workflow documents whenever working in `diffusion-speech-recognition`.
 
+## Project Goal
+
+Train an **offline (non-streaming)** speech translation model for:
+
+- English audio → Vietnamese text (`en -> vi`)
+- Vietnamese audio → English text (`vi -> en`)
+
+Streaming speech translation, legacy DiffusPeak reports/decks, other language pairs (e.g., `zh`/`cn`, `ko`), and edge/Qualcomm NPU deployment are out of scope.
+
 ## Rules (`.agents/rules/`)
 
 - [`.agents/rules/uv-env.md`](.agents/rules/uv-env.md): Use `uv` to manage the Python virtual environment and dependencies (`.python-version` is `3.12`).
@@ -15,12 +24,13 @@ Follow these project rules, skills, and workflow documents whenever working in `
 - [`.agents/skills/modal/SKILL.md`](.agents/skills/modal/SKILL.md): Run, deploy, and debug workloads on Modal (`modal` is not declared in `pyproject.toml`; use `uvx --from 'modal==1.6.4' modal` for CLI tasks).
 - [`.agents/skills/check-modal-credits/SKILL.md`](.agents/skills/check-modal-credits/SKILL.md): Check Modal workspace billing, usage, and estimated remaining compute credits.
 - [`.agents/skills/modal-jobs/SKILL.md`](.agents/skills/modal-jobs/SKILL.md): Create, configure logging for, and monitor training or evaluation jobs on Modal.
-- [`.agents/skills/feasibility-cn-en/SKILL.md`](.agents/skills/feasibility-cn-en/SKILL.md): Dataset guidance for evaluating Chinese audio → English experiments with `aiai-laboratory/feasibility-cn-en`.
 
 ## Project Documentation
 
-- [`README.md`](README.md): Repository overview, environment setup with `uv`, training modes, and Git guidelines.
-- [`scripts/qualcomm-job/README.md`](scripts/qualcomm-job/README.md): Qualcomm AI Hub compilation, patching, and NPU benchmarking guide.
+- [`README.md`](README.md): Project goal (offline `en -> vi` and `vi -> en` speech translation), repository layout, environment setup with `uv`, training/evaluation commands, and Git guidelines.
+- [`scripts/data-preprocess/README.md`](scripts/data-preprocess/README.md): Data download, precomputation, and preparation scripts.
+- [`scripts/model-manager/README.md`](scripts/model-manager/README.md): Model/checkpoint Hub management and validation evaluation scripts.
+- [`scripts/qualcomm-job/README.md`](scripts/qualcomm-job/README.md): Legacy Qualcomm AI Hub compilation, patching, and NPU benchmarking scripts (out of scope for the current goal).
 
 ## Core Working Principles
 

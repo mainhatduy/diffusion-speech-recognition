@@ -741,6 +741,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         # Resolve audio features
         if self.has_audio_encoder and precomputed_audio_embeds is not None:
             # Fast path: use pre-computed encoder output, only apply trainable projector
+            proj_dtype = self.audio_projector.weight.dtype
+            if precomputed_audio_embeds.dtype != proj_dtype:
+                precomputed_audio_embeds = precomputed_audio_embeds.to(dtype=proj_dtype)
             audio_embeds = self.audio_projector(
                 precomputed_audio_embeds
             )  # (B, T_audio, hidden_size)

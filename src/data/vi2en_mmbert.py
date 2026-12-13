@@ -39,6 +39,9 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         train_buffer_ratio: float = 0.25,
         train_buffer_min: int = 4,
         seed: int = 42,
+        group_by_length: bool = False,
+        length_group_batch_size: int = 64,
+        length_group_pool_batches: int = 16,
     ) -> None:
         """Initialize the vi-to-en mmBERT dataset.
 
@@ -55,6 +58,10 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
             train_buffer_ratio: Upper-bound ratio of buffer slots to target length.
             train_buffer_min: Minimum upper bound on buffer slots when enabled.
             seed: Random seed for shuffling and buffer length sampling.
+            group_by_length: Whether to buffer and group samples by
+                ``(audio_len + target_len)`` before yielding batches.
+            length_group_batch_size: Per-device batch size for bucket slicing.
+            length_group_pool_batches: Number of batches to sort per pool.
         """
         super().__init__()
         self.args = args
@@ -70,6 +77,10 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         self.train_buffer_ratio = float(train_buffer_ratio)
         self.train_buffer_min = int(train_buffer_min)
         self.seed = int(seed)
+        self.group_by_length = bool(group_by_length)
+        self.length_group_batch_size = max(1, int(length_group_batch_size))
+        self.length_group_pool_batches = max(1, int(length_group_pool_batches))
+        self._epoch = 0
 
     def _sample_buffer_len(
         self, target_len: int, max_room: int, rng: random.Random
@@ -146,24 +157,105 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
             "en_token_count": en_token_count,
         }
 
+    @staticmethod
+    def _flush_length_pool(
+        pool: list[dict], batch_size: int, rng: random.Random
+    ) -> list[dict]:
+        """Sort pooled samples by ``(audio_len + target_len)`` and shuffle batches."""
+        pool.sort(
+            key=lambda s: (
+                int(s["precomputed_audio_embeds"].size(0)) + int(s["active_length"])
+            )
+        )
+        batches = [pool[i : i + batch_size] for i in range(0, len(pool), batch_size)]
+        rng.shuffle(batches)
+        ordered: list[dict] = []
+        for batch in batches:
+            ordered.extend(batch)
+        return ordered
+
+    def _resolve_worker_sample_cap(self) -> int | None:
+        """Split ``max_samples`` across active DataLoader workers without exceeding total."""
+        if self.max_samples is None:
+            return None
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is None:
+            return self.max_samples
+        n_shards = getattr(self.hf_dataset, "n_shards", worker_info.num_workers)
+        active_workers = min(worker_info.num_workers, max(1, int(n_shards)))
+        if worker_info.id >= active_workers:
+            return 0
+        base, rem = divmod(self.max_samples, active_workers)
+        return base + (1 if worker_info.id < rem else 0)
+
+    def _iter_shuffled_rows(self, dataset_stream, rng: random.Random):
+        """Yield rows through a reservoir shuffle buffer without collapsing HF shards."""
+        if not (self.is_train and self.buffer_size > 1):
+            yield from dataset_stream
+            return
+        buf: list[dict] = []
+        for row in dataset_stream:
+            if len(buf) < self.buffer_size:
+                buf.append(row)
+                continue
+            idx = rng.randrange(len(buf))
+            yield buf[idx]
+            buf[idx] = row
+        rng.shuffle(buf)
+        yield from buf
+
     def __iter__(self):
         """Stream rows from the dataset, yielding processed samples."""
-        rng = random.Random(self.seed)
-        dataset_stream = self.hf_dataset
-        if self.is_train and self.buffer_size > 0:
-            dataset_stream = dataset_stream.shuffle(
-                buffer_size=self.buffer_size, seed=self.seed
-            )
+        worker_info = torch.utils.data.get_worker_info()
+        worker_id = worker_info.id if worker_info is not None else 0
+        epoch = self._epoch
+        self._epoch += 1
+        rng = random.Random(self.seed + worker_id + epoch * 997)
+        worker_cap = self._resolve_worker_sample_cap()
+        if worker_cap == 0:
+            return
+
+        row_stream = self._iter_shuffled_rows(self.hf_dataset, rng)
+
+        use_length_grouping = (
+            self.is_train
+            and self.group_by_length
+            and self.length_group_batch_size > 1
+            and self.length_group_pool_batches > 1
+        )
+        pool_size = self.length_group_batch_size * self.length_group_pool_batches
+        pool: list[dict] = []
 
         yielded = 0
-        for sample_counter, row in enumerate(dataset_stream, 1):
+        for sample_counter, row in enumerate(row_stream, 1):
             sample = self._process_row(row, sample_counter, rng)
             if sample is None:
                 continue
-            yield sample
-            yielded += 1
-            if self.max_samples is not None and yielded >= self.max_samples:
-                break
+            if use_length_grouping:
+                pool.append(sample)
+                if len(pool) >= pool_size:
+                    for item in self._flush_length_pool(
+                        pool, self.length_group_batch_size, rng
+                    ):
+                        yield item
+                        yielded += 1
+                        if worker_cap is not None and yielded >= worker_cap:
+                            return
+                    pool.clear()
+            else:
+                yield sample
+                yielded += 1
+                if worker_cap is not None and yielded >= worker_cap:
+                    return
+
+        if use_length_grouping and pool:
+            for item in self._flush_length_pool(
+                pool, self.length_group_batch_size, rng
+            ):
+                yield item
+                yielded += 1
+                if worker_cap is not None and yielded >= worker_cap:
+                    return
 
     @staticmethod
     def _resolve_buffer_settings(args, model_args=None) -> tuple[bool, float, int]:
@@ -376,6 +468,16 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
                 else train_hf
             )
 
+        group_by_length = bool(
+            getattr(
+                args,
+                "streaming_length_grouping",
+                getattr(args, "group_by_length", False),
+            )
+        )
+        length_group_batch_size = int(getattr(args, "length_group_batch_size", 64))
+        length_group_pool_batches = int(getattr(args, "length_group_pool_batches", 16))
+
         train_ds = (
             StreamingVi2EnMmBertDataset(
                 args=args,
@@ -389,6 +491,9 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
                 use_train_buffer=use_buf,
                 train_buffer_ratio=buf_ratio,
                 train_buffer_min=buf_min,
+                group_by_length=group_by_length,
+                length_group_batch_size=length_group_batch_size,
+                length_group_pool_batches=length_group_pool_batches,
             )
             if train
             else None

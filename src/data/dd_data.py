@@ -142,6 +142,24 @@ class DiscreteDiffusionDataArguments:
             "help": "Audio overlap duration in seconds for streaming augmentation."
         },
     )
+    streaming_length_grouping: bool = field(
+        default=False,
+        metadata={
+            "help": "Group streaming samples into length-sorted pools by (audio_len + target_len)."
+        },
+    )
+    length_group_batch_size: int = field(
+        default=64,
+        metadata={
+            "help": "Batch size used when partitioning length-grouped streaming pools."
+        },
+    )
+    length_group_pool_batches: int = field(
+        default=16,
+        metadata={
+            "help": "Number of batches buffered per length-grouped sorting pool."
+        },
+    )
 
 
 def load_data(

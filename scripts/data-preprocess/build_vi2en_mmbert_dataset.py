@@ -37,6 +37,8 @@ from datasets import load_dataset
 from dotenv import load_dotenv
 from huggingface_hub import (
     CommitOperationAdd,
+    CommitOperationCopy,
+    CommitOperationDelete,
     HfApi,
     HfFileSystem,
     hf_hub_download,
@@ -328,7 +330,11 @@ def process_shard(
         if final_rows:
             tables[split] = pa.Table.from_pylist(final_rows, schema=OUTPUT_SCHEMA)
 
-    return tables["train"], tables["validation"], counts
+    return (
+        tables["train"],
+        tables["validation"],
+        counts,
+    )  # validation slot holds dev split rows from train-streaming
 
 
 def build_dataset(
@@ -472,7 +478,7 @@ def build_dataset(
 
     if local_output_dir:
         os.makedirs(os.path.join(local_output_dir, "data", "train"), exist_ok=True)
-        os.makedirs(os.path.join(local_output_dir, "data", "validation"), exist_ok=True)
+        os.makedirs(os.path.join(local_output_dir, "data", "dev"), exist_ok=True)
 
     batch_size = max(1, shards_per_commit)
     for batch_start in range(0, len(pending_shards), batch_size):
@@ -532,19 +538,19 @@ def build_dataset(
                 if val_tbl is not None:
                     total_val_rows += val_tbl.num_rows
                     out_dir = (
-                        os.path.join(local_output_dir, "data", "validation")
+                        os.path.join(local_output_dir, "data", "dev")
                         if local_output_dir
                         else tmp_dir
                     )
-                    out_val_path = os.path.join(out_dir, f"val_{shard_name}")
+                    out_val_path = os.path.join(out_dir, f"dev_{shard_name}")
                     pq.write_table(val_tbl, out_val_path, compression="snappy")
                     size_mb = os.path.getsize(out_val_path) / (1024 * 1024)
                     print(
-                        f"  Val shard {shard_name}: {val_tbl.num_rows:,} rows ({size_mb:.1f} MB)"
+                        f"  Dev shard {shard_name}: {val_tbl.num_rows:,} rows ({size_mb:.1f} MB)"
                     )
                     commit_ops.append(
                         CommitOperationAdd(
-                            path_in_repo=f"data/validation/{shard_name}",
+                            path_in_repo=f"data/dev/{shard_name}",
                             path_or_fileobj=out_val_path,
                         )
                     )
@@ -681,6 +687,9 @@ def verify_dataset_stats(
     train_shards = [
         f for f in repo_files if f.startswith("data/train/") and f.endswith(".parquet")
     ]
+    dev_shards = [
+        f for f in repo_files if f.startswith("data/dev/") and f.endswith(".parquet")
+    ]
     val_shards = [
         f
         for f in repo_files
@@ -701,6 +710,8 @@ def verify_dataset_stats(
         )
 
     def _collect_split(shard_paths: list[str]) -> tuple[list[int], list[int]]:
+        if not shard_paths:
+            return [], []
         en_all: list[int] = []
         vi_all: list[int] = []
         with concurrent.futures.ThreadPoolExecutor(
@@ -712,6 +723,7 @@ def verify_dataset_stats(
         return en_all, vi_all
 
     train_en, train_vi = _collect_split(train_shards)
+    dev_en, dev_vi = _collect_split(dev_shards)
     val_en, val_vi = _collect_split(val_shards)
 
     summary = {
@@ -721,13 +733,18 @@ def verify_dataset_stats(
         "save_dtype": "float16",
         "tokenizer_repo": tokenizer_repo,
         "train_shard_count": len(train_shards),
+        "dev_shard_count": len(dev_shards),
         "validation_shard_count": len(val_shards),
         "train_samples": len(train_en),
+        "dev_samples": len(dev_en),
         "validation_samples": len(val_en),
-        "total_samples": len(train_en) + len(val_en),
+        "total_samples": len(train_en) + len(dev_en) + len(val_en),
         "train_stats": compute_corpus_stats(train_en, train_vi),
+        "dev_stats": compute_corpus_stats(dev_en, dev_vi),
         "validation_stats": compute_corpus_stats(val_en, val_vi),
-        "combined_stats": compute_corpus_stats(train_en + val_en, train_vi + val_vi),
+        "combined_stats": compute_corpus_stats(
+            train_en + dev_en + val_en, train_vi + dev_vi + val_vi
+        ),
     }
 
     if upload_metadata:
@@ -750,6 +767,563 @@ def verify_dataset_stats(
             )
 
     return summary
+
+
+def migrate_validation_to_dev(
+    target_repo: str = "aiai-laboratory/vietspeech-vi2en-mmbert",
+    hf_token: str | None = None,
+    batch_size: int = 50,
+) -> dict[str, int]:
+    """Move legacy ``data/validation/shard_*.parquet`` files to ``data/dev/``.
+
+    Uses server-side ``CommitOperationCopy`` + ``CommitOperationDelete`` so no
+    Parquet bytes need to be downloaded or re-uploaded.
+    """
+    load_dotenv()
+    token = hf_token or os.getenv("HF_TOKEN")
+    if not token:
+        raise RuntimeError("HF_TOKEN not found in environment or .env file.")
+
+    api = HfApi(token=token)
+    repo_files = set(
+        list_repo_files(repo_id=target_repo, repo_type="dataset", token=token)
+    )
+    legacy_val = sorted(
+        f
+        for f in repo_files
+        if f.startswith("data/validation/shard_") and f.endswith(".parquet")
+    )
+    existing_dev = {
+        f for f in repo_files if f.startswith("data/dev/") and f.endswith(".parquet")
+    }
+
+    copied = 0
+    deleted = 0
+    for start in range(0, len(legacy_val), batch_size):
+        chunk = legacy_val[start : start + batch_size]
+        ops: list[CommitOperationCopy | CommitOperationDelete] = []
+        for src_path in chunk:
+            dst_path = f"data/dev/{os.path.basename(src_path)}"
+            if dst_path not in existing_dev:
+                ops.append(
+                    CommitOperationCopy(
+                        src_path_in_repo=src_path, path_in_repo=dst_path
+                    )
+                )
+                copied += 1
+            ops.append(CommitOperationDelete(path_in_repo=src_path))
+            deleted += 1
+        if ops:
+            _retry_hf_op(
+                lambda o=ops: api.create_commit(
+                    repo_id=target_repo,
+                    repo_type="dataset",
+                    operations=o,
+                    commit_message="Move train-streaming validation subset to data/dev/",
+                    token=token,
+                ),
+                desc=f"migrate {chunk[0]}..{chunk[-1]}",
+            )
+    return {"copied_to_dev": copied, "deleted_from_validation": deleted}
+
+
+def build_validation_from_translated(
+    val_translated_repo: str = "aiai-laboratory/vietspeech-validation-translated",
+    target_repo: str = "aiai-laboratory/vietspeech-vi2en-mmbert",
+    tokenizer_repo: str = "aiai-laboratory/mmBERT-small-vien",
+    audio_encoder_name: str = "UsefulSensors/moonshine-streaming-medium",
+    batch_size: int = 32,
+    rows_per_shard: int = 5200,
+    cache_dir: str | None = None,
+    hf_token: str | None = None,
+) -> dict[str, Any]:
+    """Encode all samples of ``vietspeech-validation-translated`` into ``data/validation/``.
+
+    Uses the frozen Moonshine encoder and ``Wav2Vec2FeatureExtractor``
+    (16 kHz, ``pad_to_multiple_of=80``, fp16 inference cast to float16) matching
+    ``precompute_embeddings.py``, and tokenizes English targets with
+    ``PrunedTokenizer``.
+    """
+    import torch
+    from datasets import Audio
+    from transformers import MoonshineStreamingModel, Wav2Vec2FeatureExtractor
+
+    from data.utils import _decode_wav_bytes
+
+    load_dotenv()
+    token = hf_token or os.getenv("HF_TOKEN")
+    if not token:
+        raise RuntimeError("HF_TOKEN not found in environment or .env file.")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tokenizer = PrunedTokenizer.from_pretrained(
+        tokenizer_repo, cache_dir=cache_dir, token=token
+    )
+    feat_ext = Wav2Vec2FeatureExtractor.from_pretrained(
+        audio_encoder_name, cache_dir=cache_dir, token=token
+    )
+    encoder = (
+        MoonshineStreamingModel.from_pretrained(
+            audio_encoder_name, cache_dir=cache_dir, token=token
+        )
+        .encoder.to(device)
+        .eval()
+    )
+    for param in encoder.parameters():
+        param.requires_grad = False
+
+    val_ds = load_dataset(
+        val_translated_repo, split="validation", token=token, cache_dir=cache_dir
+    ).cast_column("audio", Audio(decode=False))
+
+    records: list[dict[str, Any]] = []
+    en_texts: list[str] = []
+    waveforms: list[np.ndarray] = []
+    sample_meta: list[tuple[str, str, int]] = []
+
+    target_sr = 16000
+    for idx in range(len(val_ds)):
+        row = val_ds[idx]
+        vi_txt = (row.get("vietnamese") or "").strip()
+        en_txt = (row.get("english") or "").strip()
+        audio_info = row.get("audio")
+        if not (vi_txt and en_txt and audio_info and audio_info.get("bytes")):
+            continue
+        waveform, sr = _decode_wav_bytes(audio_info["bytes"])
+        if sr != target_sr:
+            new_len = int(len(waveform) * (target_sr / sr))
+            waveform = np.interp(
+                np.linspace(0, len(waveform) - 1, new_len),
+                np.arange(len(waveform)),
+                waveform,
+            )
+        audio_in = feat_ext(
+            waveform, sampling_rate=target_sr, return_tensors="pt", padding=False
+        )
+        waveforms.append(audio_in.input_values.squeeze(0).numpy())
+        en_texts.append(en_txt)
+        sample_meta.append((str(row["id"]), vi_txt, count_vi_syllables(vi_txt)))
+
+    all_en_ids: list[list[int]] = []
+    for start in range(0, len(en_texts), 1024):
+        enc = tokenizer(
+            en_texts[start : start + 1024],
+            add_special_tokens=False,
+            padding=False,
+            truncation=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+        )
+        all_en_ids.extend(enc["input_ids"])
+
+    en_counts: list[int] = []
+    vi_counts: list[int] = []
+
+    with (
+        torch.no_grad(),
+        torch.amp.autocast(
+            "cuda", dtype=torch.float16, enabled=(device.type == "cuda")
+        ),
+    ):
+        for start in range(0, len(waveforms), batch_size):
+            batch_wavs = waveforms[start : start + batch_size]
+            max_len = max(w.shape[-1] for w in batch_wavs)
+            max_len = ((max_len + 79) // 80) * 80
+            padded = torch.zeros(len(batch_wavs), max_len, dtype=torch.float32)
+            mask = torch.zeros(len(batch_wavs), max_len, dtype=torch.long)
+            for i, w in enumerate(batch_wavs):
+                length = w.shape[-1]
+                padded[i, :length] = torch.from_numpy(w)
+                mask[i, :length] = 1
+            out = encoder(padded.to(device), attention_mask=mask.to(device))
+            embeds = out.last_hidden_state
+            if hasattr(out, "attention_mask") and out.attention_mask is not None:
+                vmask = out.attention_mask
+            else:
+                vmask = encoder._get_feature_vector_attention_mask(
+                    embeds.size(1), mask.to(device)
+                )
+            for i in range(len(batch_wavs)):
+                global_i = start + i
+                ids = [int(x) for x in all_en_ids[global_i]]
+                if not ids:
+                    continue
+                vlen = (
+                    int(vmask[i].sum().item()) if vmask is not None else embeds.size(1)
+                )
+                emb_np = embeds[i, :vlen].detach().cpu().numpy().astype(np.float16)
+                wid, vi_txt, vi_syl = sample_meta[global_i]
+                records.append(
+                    {
+                        "id": wid,
+                        "embedding_bytes": emb_np.tobytes(),
+                        "shape": [int(emb_np.shape[0]), int(emb_np.shape[1])],
+                        "audio_length": int(emb_np.shape[0]),
+                        "en_input_ids": ids,
+                        "en_token_count": len(ids),
+                        "vi_text": vi_txt,
+                        "vi_syllable_count": int(vi_syl),
+                    }
+                )
+                en_counts.append(len(ids))
+                vi_counts.append(int(vi_syl))
+
+    api = HfApi(token=token)
+    existing_val = [
+        f
+        for f in list_repo_files(repo_id=target_repo, repo_type="dataset", token=token)
+        if f.startswith("data/validation/") and f.endswith(".parquet")
+    ]
+    ops: list[CommitOperationAdd | CommitOperationDelete] = []
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        new_files: set[str] = set()
+        for shard_idx, start in enumerate(range(0, len(records), rows_per_shard)):
+            chunk = records[start : start + rows_per_shard]
+            tbl = pa.Table.from_pylist(chunk, schema=OUTPUT_SCHEMA)
+            fname = f"val_shard_{shard_idx:05d}.parquet"
+            local_p = os.path.join(tmp_dir, fname)
+            pq.write_table(tbl, local_p, compression="snappy")
+            repo_p = f"data/validation/{fname}"
+            new_files.add(repo_p)
+            ops.append(CommitOperationAdd(path_in_repo=repo_p, path_or_fileobj=local_p))
+        for old_f in existing_val:
+            if old_f not in new_files:
+                ops.append(CommitOperationDelete(path_in_repo=old_f))
+        _retry_hf_op(
+            lambda: api.create_commit(
+                repo_id=target_repo,
+                repo_type="dataset",
+                operations=ops,
+                commit_message=(
+                    f"Add full validation split from {val_translated_repo} ({len(records)} samples)"
+                ),
+                token=token,
+            ),
+            desc="commit full validation split",
+        )
+
+    return {
+        "source_rows": len(val_ds),
+        "validation_rows": len(records),
+        "validation_shards": (len(records) + rows_per_shard - 1) // rows_per_shard,
+        "validation_stats": compute_corpus_stats(en_counts, vi_counts),
+    }
+
+
+def compute_vs_mismatched_ids(
+    train_translated_repo: str = "aiai-laboratory/vietspeech-train-translated",
+    vietspeech_repo: str = "NhutP/VietSpeech",
+    cache_dir: str | None = None,
+    hf_token: str | None = None,
+) -> dict[str, Any]:
+    """Spot-check ``NhutP/VietSpeech`` row-order parity on first, middle, and last shards.
+
+    Avoids hitting Hugging Face Hub rate limits by checking dataset total row
+    count via metadata and comparing ``transcription`` against
+    ``vietspeech-train-translated`` on 3 shards (indices ``0``, ``N//2``, ``N-1``).
+    """
+    from datasets import load_dataset_builder
+
+    load_dotenv()
+    token = hf_token or os.getenv("HF_TOKEN")
+    if not token:
+        raise RuntimeError("HF_TOKEN not found in environment or .env file.")
+
+    train_ds = load_dataset(
+        train_translated_repo, split="train", token=token, cache_dir=cache_dir
+    )
+    tr_vi_nfc = [
+        unicodedata.normalize("NFC", (t or "").strip()) for t in train_ds["vietnamese"]
+    ]
+    vs_info = load_dataset_builder(vietspeech_repo, token=token).info
+    vs_total_rows = int(vs_info.splits["train"].num_examples)
+
+    vs_files = sorted(
+        f
+        for f in list_repo_files(
+            repo_id=vietspeech_repo, repo_type="dataset", token=token
+        )
+        if f.endswith(".parquet")
+    )
+    spot_indices = sorted({0, len(vs_files) // 2, len(vs_files) - 1})
+    fs = HfFileSystem(token=token)
+
+    def _read_spot_row_group(
+        rel_p: str, last_rg: bool = False
+    ) -> tuple[list[str], int]:
+        with fs.open(f"datasets/{vietspeech_repo}/{rel_p}", "rb") as f:
+            pf = pq.ParquetFile(f)
+            rg_idx = (pf.num_row_groups - 1) if last_rg else 0
+            tbl = pf.read_row_group(rg_idx, columns=["transcription"])
+            return (
+                [
+                    unicodedata.normalize("NFC", (t or "").strip())
+                    for t in tbl["transcription"].to_pylist()
+                ],
+                int(pf.metadata.num_rows),
+            )
+
+    mismatched_ids: set[str] = set()
+    mismatch_rows = 0
+    spot_results: list[dict[str, Any]] = []
+
+    row_count_matches = vs_total_rows == len(train_ds)
+    if not row_count_matches:
+        from collections import Counter
+
+        id_counts = Counter(train_ds["id"])
+        mismatched_ids = {k for k, c in id_counts.items() if c > 1}
+        mismatch_rows = len(train_ds)
+    else:
+        last_idx = len(vs_files) - 1
+        for sidx in spot_indices:
+            rel_p = vs_files[sidx]
+            is_last = sidx == last_idx
+            vs_chunk, shard_rows = _read_spot_row_group(rel_p, last_rg=is_last)
+            n = len(vs_chunk)
+            if sidx == 0:
+                offset = 0
+            elif is_last:
+                offset = len(tr_vi_nfc) - n
+            else:
+                anchor = vs_chunk[:5]
+                offset = -1
+                for cand in range(len(tr_vi_nfc) - 5):
+                    if tr_vi_nfc[cand : cand + 5] == anchor:
+                        offset = cand
+                        break
+            if offset < 0:
+                local_mismatches = n
+            else:
+                local_mismatches = 0
+                for j, (tr_t, vs_t) in enumerate(
+                    zip(tr_vi_nfc[offset : offset + n], vs_chunk)
+                ):
+                    if tr_t != vs_t:
+                        local_mismatches += 1
+                        wid = train_ds["id"][offset + j]
+                        if wid:
+                            mismatched_ids.add(wid)
+            mismatch_rows += local_mismatches
+            spot_results.append(
+                {
+                    "shard_idx": sidx,
+                    "file": rel_p,
+                    "shard_total_rows": shard_rows,
+                    "checked_rows": n,
+                    "offset": offset,
+                    "mismatches": local_mismatches,
+                }
+            )
+
+    return {
+        "row_order_confirmed": row_count_matches and mismatch_rows == 0,
+        "train_translated_rows": len(train_ds),
+        "vietspeech_rows": vs_total_rows,
+        "mismatch_row_count": mismatch_rows,
+        "mismatched_ids": sorted(mismatched_ids),
+        "spot_checks": spot_results,
+    }
+
+
+def audit_and_clean_train_shards(
+    shard_start: int = 0,
+    shard_end: int | None = None,
+    target_repo: str = "aiai-laboratory/vietspeech-vi2en-mmbert",
+    streaming_repo: str = "aiai-laboratory/vietspeech-train-streaming",
+    train_translated_repo: str = "aiai-laboratory/vietspeech-train-translated",
+    val_translated_repo: str = "aiai-laboratory/vietspeech-validation-translated",
+    vietspeech_repo: str = "NhutP/VietSpeech",
+    apply_cleaning: bool = False,
+    shards_per_commit: int = 5,
+    cache_dir: str | None = None,
+    hf_token: str | None = None,
+    mismatched_vs_ids: set[str] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Audit colliding filenames and validation overlap in ``data/train/`` shards.
+
+    Confirms whether ``NhutP/VietSpeech`` matches ``vietspeech-train-translated``
+    row-by-row and whether ``vietspeech-train-streaming``'s ``english`` token
+    sequence matches the last-occurrence text in ``train_map``. Removes every
+    row whose ``id`` overlaps ``vietspeech-validation-translated`` or whose
+    colliding-filename audio-text pairing cannot be confirmed.
+    """
+    from collections import Counter
+
+    from transformers import AutoTokenizer
+
+    from data.utils import normalize_text
+
+    load_dotenv()
+    token = hf_token or os.getenv("HF_TOKEN")
+    if not token:
+        raise RuntimeError("HF_TOKEN not found in environment or .env file.")
+
+    train_ds = load_dataset(
+        train_translated_repo, split="train", token=token, cache_dir=cache_dir
+    )
+    id_counts = Counter(train_ds["id"])
+    tr_last: dict[str, tuple[str, str]] = {}
+    for wid, vi_txt, en_txt in zip(
+        train_ds["id"], train_ds["vietnamese"], train_ds["english"]
+    ):
+        if wid and vi_txt and en_txt:
+            tr_last[wid] = (vi_txt, en_txt)
+
+    val_ds = load_dataset(
+        val_translated_repo, split="validation", token=token, cache_dir=cache_dir
+    )
+    val_ids = {wid for wid in val_ds["id"] if wid}
+    val_text_pairs = {
+        (
+            normalize_text(unicodedata.normalize("NFC", vi or "")),
+            normalize_text(en or ""),
+        )
+        for vi, en in zip(val_ds["vietnamese"], val_ds["english"])
+        if vi and en
+    }
+
+    fs = HfFileSystem(token=token)
+    if mismatched_vs_ids is None:
+        vs_audit = compute_vs_mismatched_ids(
+            train_translated_repo=train_translated_repo,
+            vietspeech_repo=vietspeech_repo,
+            cache_dir=cache_dir,
+            hf_token=token,
+        )
+        mismatched_set = set(vs_audit["mismatched_ids"])
+    else:
+        mismatched_set = set(mismatched_vs_ids)
+
+    xlmr_tok = AutoTokenizer.from_pretrained(
+        "FacebookAI/xlm-roberta-base", use_fast=False, cache_dir=cache_dir
+    )
+
+    target_files = sorted(
+        f
+        for f in list_repo_files(repo_id=target_repo, repo_type="dataset", token=token)
+        if f.startswith("data/train/") and f.endswith(".parquet")
+    )
+    selected_train = select_shard_slice(
+        target_files, shard_start=shard_start, shard_end=shard_end
+    )
+
+    api = HfApi(token=token)
+    stats = {
+        "train_rows_before": 0,
+        "train_rows_kept": 0,
+        "train_rows_colliding_id_kept": 0,
+        "train_rows_removed_collision": 0,
+        "train_rows_removed_val_overlap": 0,
+        "vs_transcription_mismatches": len(mismatched_set),
+        "sample_colliding_checked": [],
+        "shards_rewritten": 0,
+    }
+
+    for batch_start in range(0, len(selected_train), max(1, shards_per_commit)):
+        batch = selected_train[batch_start : batch_start + max(1, shards_per_commit)]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            commit_ops: list[CommitOperationAdd] = []
+            for train_rel in batch:
+                shard_name = os.path.basename(train_rel)
+                stream_rel = f"data/{shard_name}"
+
+                # Read streaming english token IDs to verify per-row text alignment.
+                with fs.open(f"datasets/{streaming_repo}/{stream_rel}", "rb") as f:
+                    st_tbl = pq.ParquetFile(f).read(columns=["embed_file", "english"])
+                stream_en_map: dict[str, str] = {}
+                for ef, en_ids in zip(
+                    st_tbl["embed_file"].to_pylist(), st_tbl["english"].to_pylist()
+                ):
+                    wid = _embed_file_to_sample_id(ef)
+                    stream_en_map[wid] = normalize_text(
+                        xlmr_tok.decode(en_ids, skip_special_tokens=True)
+                    )
+
+                with fs.open(f"datasets/{target_repo}/{train_rel}", "rb") as f:
+                    meta_tbl = pq.ParquetFile(f).read(columns=["id", "vi_text"])
+
+                ids_col = meta_tbl["id"].to_pylist()
+                vi_col = meta_tbl["vi_text"].to_pylist()
+                stats["train_rows_before"] += len(ids_col)
+                keep_indices: list[int] = []
+                removed_here = 0
+
+                for idx, (wid, vi_txt) in enumerate(zip(ids_col, vi_col)):
+                    tr_pair = (
+                        normalize_text(unicodedata.normalize("NFC", vi_txt or "")),
+                        normalize_text(tr_last.get(wid, ("", ""))[1]),
+                    )
+                    if wid in val_ids or tr_pair in val_text_pairs:
+                        stats["train_rows_removed_val_overlap"] += 1
+                        removed_here += 1
+                        continue
+
+                    is_colliding = id_counts.get(wid, 0) > 1
+                    if is_colliding:
+                        expected_norm = tr_pair[1]
+                        stream_norm = stream_en_map.get(wid, "")
+                        text_matches = bool(expected_norm) and (
+                            stream_norm == expected_norm
+                            or (
+                                len(stream_norm) >= 40
+                                and expected_norm.startswith(stream_norm)
+                            )
+                        )
+                        confirmed = (wid not in mismatched_set) and text_matches
+                        if len(stats["sample_colliding_checked"]) < 10:
+                            stats["sample_colliding_checked"].append(
+                                {
+                                    "id": wid,
+                                    "occurrences": id_counts[wid],
+                                    "confirmed": confirmed,
+                                    "stream_en": stream_norm[:60],
+                                    "last_en": expected_norm[:60],
+                                }
+                            )
+                        if not confirmed:
+                            stats["train_rows_removed_collision"] += 1
+                            removed_here += 1
+                            continue
+                        stats["train_rows_colliding_id_kept"] += 1
+
+                    keep_indices.append(idx)
+                    stats["train_rows_kept"] += 1
+
+                if apply_cleaning and removed_here > 0:
+                    local_train = hf_hub_download(
+                        repo_id=target_repo,
+                        filename=train_rel,
+                        repo_type="dataset",
+                        token=token,
+                        local_dir=tmp_dir,
+                    )
+                    full_tbl = pq.read_table(local_train)
+                    cleaned_tbl = full_tbl.take(keep_indices)
+                    out_path = os.path.join(tmp_dir, f"clean_{shard_name}")
+                    pq.write_table(cleaned_tbl, out_path, compression="snappy")
+                    commit_ops.append(
+                        CommitOperationAdd(
+                            path_in_repo=train_rel, path_or_fileobj=out_path
+                        )
+                    )
+                    stats["shards_rewritten"] += 1
+                    if os.path.exists(local_train):
+                        os.remove(local_train)
+
+            if apply_cleaning and commit_ops:
+                _retry_hf_op(
+                    lambda ops=commit_ops, bs=batch: api.create_commit(
+                        repo_id=target_repo,
+                        repo_type="dataset",
+                        operations=ops,
+                        commit_message=f"Clean train shards {bs[0]}..{bs[-1]}",
+                        token=token,
+                    ),
+                    desc=f"clean {batch[0]}..{batch[-1]}",
+                )
+
+    return stats
 
 
 def parse_args() -> argparse.Namespace:

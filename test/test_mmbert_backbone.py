@@ -749,7 +749,7 @@ def test_build_vi2en_shard_range_and_resume(tmp_path):
         assert summary["train_samples_this_run"] == 1
         assert summary["validation_samples_this_run"] == 1
         assert (out_dir / "data" / "train" / "shard_00001.parquet").is_file()
-        assert (out_dir / "data" / "validation" / "val_shard_00001.parquet").is_file()
+        assert (out_dir / "data" / "dev" / "dev_shard_00001.parquet").is_file()
 
         # Calling again with resume=True skips already built local shard
         summary_resumed = mod.build_dataset(

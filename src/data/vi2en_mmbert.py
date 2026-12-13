@@ -80,6 +80,7 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         self.group_by_length = bool(group_by_length)
         self.length_group_batch_size = max(1, int(length_group_batch_size))
         self.length_group_pool_batches = max(1, int(length_group_pool_batches))
+        self._epoch = 0
 
     def _sample_buffer_len(
         self, target_len: int, max_room: int, rng: random.Random
@@ -187,20 +188,34 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         base, rem = divmod(self.max_samples, active_workers)
         return base + (1 if worker_info.id < rem else 0)
 
+    def _iter_shuffled_rows(self, dataset_stream, rng: random.Random):
+        """Yield rows through a reservoir shuffle buffer without collapsing HF shards."""
+        if not (self.is_train and self.buffer_size > 1):
+            yield from dataset_stream
+            return
+        buf: list[dict] = []
+        for row in dataset_stream:
+            if len(buf) < self.buffer_size:
+                buf.append(row)
+                continue
+            idx = rng.randrange(len(buf))
+            yield buf[idx]
+            buf[idx] = row
+        rng.shuffle(buf)
+        yield from buf
+
     def __iter__(self):
         """Stream rows from the dataset, yielding processed samples."""
         worker_info = torch.utils.data.get_worker_info()
         worker_id = worker_info.id if worker_info is not None else 0
-        rng = random.Random(self.seed + worker_id)
+        epoch = self._epoch
+        self._epoch += 1
+        rng = random.Random(self.seed + worker_id + epoch * 997)
         worker_cap = self._resolve_worker_sample_cap()
         if worker_cap == 0:
             return
 
-        dataset_stream = self.hf_dataset
-        if self.is_train and self.buffer_size > 0:
-            dataset_stream = dataset_stream.shuffle(
-                buffer_size=self.buffer_size, seed=self.seed
-            )
+        row_stream = self._iter_shuffled_rows(self.hf_dataset, rng)
 
         use_length_grouping = (
             self.is_train
@@ -212,7 +227,7 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         pool: list[dict] = []
 
         yielded = 0
-        for sample_counter, row in enumerate(dataset_stream, 1):
+        for sample_counter, row in enumerate(row_stream, 1):
             sample = self._process_row(row, sample_counter, rng)
             if sample is None:
                 continue
@@ -453,7 +468,13 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
                 else train_hf
             )
 
-        group_by_length = bool(getattr(args, "group_by_length", False))
+        group_by_length = bool(
+            getattr(
+                args,
+                "streaming_length_grouping",
+                getattr(args, "group_by_length", False),
+            )
+        )
         length_group_batch_size = int(getattr(args, "length_group_batch_size", 64))
         length_group_pool_batches = int(getattr(args, "length_group_pool_batches", 16))
 

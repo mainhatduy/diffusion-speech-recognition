@@ -4,6 +4,9 @@ Usage:
     # Build missing dataset shards (2..151) on CPU workers + verify stats
     uv run modal run modal_app/train_app.py::build_all_data
 
+    # Stage full dataset onto the Modal Volume (/vol/data/full) for fast local I/O
+    uv run modal run modal_app/train_app.py::stage_data
+
     # Run L40S optimization ablation & batch size sweep
     uv run modal run modal_app/train_app.py::benchmark_l40s
 
@@ -20,6 +23,7 @@ import importlib.util
 import json
 import logging
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -34,10 +38,13 @@ VOLUME_NAME = "diffspeech-vi2en"
 HF_SECRET_NAME = "diffspeech-hf"
 WANDB_SECRET_NAME = "diffspeech-wandb"
 WANDB_PROJECT_NAME = "diffusion-speech-recognition"
+DEFAULT_DATASET_REPO_ID = "aiai-laboratory/vietspeech-vi2en-mmbert"
 DEFAULT_HUB_MODEL_ID = "aiai-laboratory/diffusion-vi2en-mmbert"
 VOLUME_MOUNT_PATH = "/vol"
+SMOKE_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/smoke"
+FULL_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/full"
 REMOTE_APP_DIR = "/app"
-L40S_HOURLY_USD = 1.95
+L40S_HOURLY_USD = 1.99
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,14 +73,18 @@ def _resolve_training_secrets() -> list[modal.Secret]:
 def build_image(project_root: Path = PROJECT_ROOT) -> modal.Image:
     """Build the Modal container image from ``pyproject.toml`` and ``uv.lock``.
 
-    Installs system dependencies needed for audio decoding and ``torch.compile``
-    (``build-essential``), syncs locked Python dependencies via ``uv_sync``
-    (which resolves ``torch==2.11.0+cu128`` on Linux), optionally installs a
+    Uses NVIDIA's CUDA 12.8.1 devel image (matching ``torch==2.11.0+cu128`` in
+    ``uv.lock`` so ``CUDA_HOME`` and ``nvcc`` are available for DeepSpeed/Inductor),
+    installs system dependencies needed for audio decoding and compilation,
+    syncs locked Python dependencies via ``uv_sync``, optionally installs a
     prebuilt ``flash-attn`` wheel if ``FLASH_ATTN_WHEEL_URL`` is configured, and
     mounts ``src/``, ``configs/``, and ``scripts/``.
     """
     base_image = (
-        modal.Image.debian_slim(python_version="3.12")
+        modal.Image.from_registry(
+            "nvidia/cuda:12.8.1-devel-ubuntu24.04", add_python="3.12"
+        )
+        .entrypoint([])
         .apt_install("git", "libsndfile1", "build-essential")
         .uv_sync(uv_project_dir=str(project_root), frozen=True)
     )
@@ -87,6 +98,7 @@ def build_image(project_root: Path = PROJECT_ROOT) -> modal.Image:
     return (
         base_image.env(
             {
+                "CUDA_HOME": "/usr/local/cuda",
                 "PYTHONPATH": f"{REMOTE_APP_DIR}/src:{REMOTE_APP_DIR}/scripts:{REMOTE_APP_DIR}",
                 "HF_HOME": f"{VOLUME_MOUNT_PATH}/hf_cache",
                 "HF_DATASETS_CACHE": f"{VOLUME_MOUNT_PATH}/dataset_cache",
@@ -361,6 +373,297 @@ def build_all_data(
     }
 
 
+@app.function(
+    image=image,
+    cpu=4,
+    memory=16384,
+    timeout=3600,
+    max_containers=5,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def clean_train_slice(
+    shard_start: int,
+    shard_end: int,
+    apply_cleaning: bool = True,
+    mismatched_vs_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Audit and optionally clean colliding/overlapping rows in ``data/train/``."""
+    _ensure_remote_sys_path()
+    dataset_builder = _load_script_module(
+        "scripts/data-preprocess/build_vi2en_mmbert_dataset.py",
+        "build_vi2en_mmbert_dataset",
+    )
+    return dataset_builder.audit_and_clean_train_shards(
+        shard_start=shard_start,
+        shard_end=shard_end,
+        apply_cleaning=apply_cleaning,
+        cache_dir="/tmp/dataset_cache",
+        mismatched_vs_ids=mismatched_vs_ids,
+    )
+
+
+@app.function(
+    image=image,
+    cpu=4,
+    memory=8192,
+    timeout=1800,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def audit_vs_order() -> dict[str, Any]:
+    """Check ``NhutP/VietSpeech`` row alignment with ``train-translated`` once."""
+    _ensure_remote_sys_path()
+    dataset_builder = _load_script_module(
+        "scripts/data-preprocess/build_vi2en_mmbert_dataset.py",
+        "build_vi2en_mmbert_dataset",
+    )
+    res = dataset_builder.compute_vs_mismatched_ids(cache_dir="/tmp/dataset_cache")
+    print(
+        f"[audit_vs_order] row_order_confirmed={res['row_order_confirmed']} "
+        f"mismatched_rows={res['mismatch_row_count']} "
+        f"mismatched_ids={len(res['mismatched_ids'])}",
+        flush=True,
+    )
+    return res
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    timeout=1800,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def build_validation_split() -> dict[str, Any]:
+    """Migrate legacy ``data/validation/shard_*.parquet`` to ``data/dev/`` and encode full validation."""
+    _ensure_remote_sys_path()
+    volume.reload()
+    dataset_builder = _load_script_module(
+        "scripts/data-preprocess/build_vi2en_mmbert_dataset.py",
+        "build_vi2en_mmbert_dataset",
+    )
+    migrated = dataset_builder.migrate_validation_to_dev()
+    print(f"[build_validation_split] Migrated to data/dev/: {migrated}", flush=True)
+    val_summary = dataset_builder.build_validation_from_translated(
+        cache_dir=f"{VOLUME_MOUNT_PATH}/hf_cache"
+    )
+    print(
+        f"[build_validation_split] Built full validation split: {json.dumps(val_summary, indent=2)}",
+        flush=True,
+    )
+    return {"migrated": migrated, "validation": val_summary}
+
+
+@app.function(
+    image=image,
+    cpu=2,
+    memory=4096,
+    timeout=7200,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def fix_dataset_splits(
+    apply_cleaning: bool = True,
+    chunk_size: int = 15,
+    rebuild_validation: bool = False,
+) -> dict[str, Any]:
+    """Build dev/validation splits, audit/clean train shards, and verify final dataset."""
+    val_res: dict[str, Any] = {"skipped": True}
+    if rebuild_validation:
+        val_res = build_validation_split.remote()
+
+    vs_audit = audit_vs_order.remote()
+    mismatched_ids = vs_audit["mismatched_ids"]
+
+    ranges = compute_shard_ranges(0, 151, chunk_size)
+    starts = [s for s, _ in ranges]
+    ends = [e for _, e in ranges]
+    slice_stats = list(
+        clean_train_slice.map(
+            starts,
+            ends,
+            kwargs={
+                "apply_cleaning": apply_cleaning,
+                "mismatched_vs_ids": mismatched_ids,
+            },
+        )
+    )
+
+    agg = {
+        "vs_row_order_audit": {
+            "row_order_confirmed": vs_audit["row_order_confirmed"],
+            "mismatch_row_count": vs_audit["mismatch_row_count"],
+            "mismatched_id_count": len(mismatched_ids),
+            "spot_checks": vs_audit.get("spot_checks", []),
+        },
+        "train_rows_before": sum(s["train_rows_before"] for s in slice_stats),
+        "train_rows_kept": sum(s["train_rows_kept"] for s in slice_stats),
+        "train_rows_colliding_id_kept": sum(
+            s["train_rows_colliding_id_kept"] for s in slice_stats
+        ),
+        "train_rows_removed_collision": sum(
+            s["train_rows_removed_collision"] for s in slice_stats
+        ),
+        "train_rows_removed_val_overlap": sum(
+            s["train_rows_removed_val_overlap"] for s in slice_stats
+        ),
+        "shards_rewritten": sum(s["shards_rewritten"] for s in slice_stats),
+        "sample_colliding_checked": slice_stats[0].get("sample_colliding_checked", [])
+        if slice_stats
+        else [],
+    }
+    verification = verify_data.remote(upload_metadata=True)
+    report = {
+        "validation_migration_and_build": val_res,
+        "train_audit_and_cleaning": agg,
+        "verification": verification,
+    }
+    _write_json_atomic(Path(f"{VOLUME_MOUNT_PATH}/logs/dataset_cleanup.json"), report)
+    volume.commit()
+    print(json.dumps(report, indent=2), flush=True)
+    return report
+
+
+def _stage_dataset_dir(
+    *,
+    repo_id: str,
+    dest_dir: Path,
+    train_shard_limit: int | None = None,
+    include_dev: bool = False,
+    hf_token: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Download dataset Parquet shards and ``metadata.json`` onto the Modal Volume."""
+    from huggingface_hub import list_repo_files, snapshot_download
+
+    resolved_token = hf_token or os.getenv("HF_TOKEN")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = dest_dir / "metadata.json"
+    train_dir = dest_dir / "data" / "train"
+    val_dir = dest_dir / "data" / "validation"
+    dev_dir = dest_dir / "data" / "dev"
+
+    existing_train = sorted(train_dir.glob("*.parquet")) if train_dir.exists() else []
+    existing_val = sorted(val_dir.glob("*.parquet")) if val_dir.exists() else []
+    existing_dev = sorted(dev_dir.glob("*.parquet")) if dev_dir.exists() else []
+
+    expected_train = train_shard_limit if train_shard_limit is not None else 151
+    already_staged = (
+        not force
+        and meta_path.is_file()
+        and len(existing_train) >= expected_train
+        and len(existing_val) >= 2
+        and (not include_dev or len(existing_dev) >= 151)
+    )
+    if already_staged:
+        return {
+            "repo_id": repo_id,
+            "dest_dir": str(dest_dir),
+            "train_shards": len(existing_train),
+            "val_shards": len(existing_val),
+            "dev_shards": len(existing_dev),
+            "cached": True,
+        }
+
+    patterns = ["metadata.json", "data/validation/*.parquet"]
+    if train_shard_limit is not None:
+        repo_train = sorted(
+            f
+            for f in list_repo_files(
+                repo_id=repo_id, repo_type="dataset", token=resolved_token
+            )
+            if f.startswith("data/train/") and f.endswith(".parquet")
+        )
+        patterns.extend(repo_train[:train_shard_limit])
+    else:
+        patterns.append("data/train/*.parquet")
+    if include_dev:
+        patterns.append("data/dev/*.parquet")
+
+    print(
+        f"[stage_data] Staging {repo_id} -> {dest_dir} "
+        f"(train_shard_limit={train_shard_limit}, include_dev={include_dev})...",
+        flush=True,
+    )
+    snapshot_download(
+        repo_id=repo_id,
+        repo_type="dataset",
+        local_dir=str(dest_dir),
+        allow_patterns=patterns,
+        token=resolved_token,
+        max_workers=8,
+    )
+    # Remove snapshot_download internal metadata cache inside dest_dir if present.
+    shutil.rmtree(dest_dir / ".cache", ignore_errors=True)
+
+    staged_train = sorted(train_dir.glob("*.parquet")) if train_dir.exists() else []
+    staged_val = sorted(val_dir.glob("*.parquet")) if val_dir.exists() else []
+    staged_dev = sorted(dev_dir.glob("*.parquet")) if dev_dir.exists() else []
+    if len(staged_train) < expected_train or not staged_val:
+        raise RuntimeError(
+            f"Incomplete staging in {dest_dir}: train_shards={len(staged_train)} "
+            f"(expected >= {expected_train}), val_shards={len(staged_val)}"
+        )
+    volume.commit()
+    return {
+        "repo_id": repo_id,
+        "dest_dir": str(dest_dir),
+        "train_shards": len(staged_train),
+        "val_shards": len(staged_val),
+        "dev_shards": len(staged_dev),
+        "cached": False,
+    }
+
+
+@app.function(
+    image=image,
+    cpu=4,
+    memory=16384,
+    timeout=3600,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def stage_data(
+    repo_id: str = DEFAULT_DATASET_REPO_ID,
+    subset: str = "full",
+    smoke_train_shards: int = 4,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Stage dataset Parquet shards onto the Modal Volume for zero-stall training.
+
+    Args:
+        repo_id: Source Hugging Face dataset repository ID.
+        subset: Which subset(s) to stage: ``"smoke"``, ``"full"``, or ``"all"``.
+        smoke_train_shards: Number of train shards to stage into ``/vol/data/smoke``.
+        force: Re-download even if shards are already present on the Volume.
+    """
+    volume.reload()
+    results: dict[str, Any] = {}
+    if subset in {"smoke", "all"}:
+        results["smoke"] = _stage_dataset_dir(
+            repo_id=repo_id,
+            dest_dir=Path(SMOKE_DATA_DIR),
+            train_shard_limit=smoke_train_shards,
+            include_dev=False,
+            force=force,
+        )
+    if subset in {"full", "all"}:
+        results["full"] = _stage_dataset_dir(
+            repo_id=repo_id,
+            dest_dir=Path(FULL_DATA_DIR),
+            train_shard_limit=None,
+            include_dev=True,
+            force=force,
+        )
+    if not results:
+        raise ValueError(
+            f"Unsupported subset '{subset}'; expected smoke, full, or all."
+        )
+    print(f"[stage_data] Complete: {json.dumps(results, indent=2)}", flush=True)
+    return results
+
+
 def _sample_gpu_utilization(handle) -> float | None:
     """Query current GPU compute utilization percentage via NVML."""
     if handle is None:
@@ -419,7 +722,7 @@ def _run_benchmark_setting(
     torch.cuda.reset_peak_memory_stats()
 
     local_data_args = copy.deepcopy(data_args)
-    local_data_args.group_by_length = group_by_length
+    local_data_args.streaming_length_grouping = group_by_length
     local_data_args.length_group_batch_size = batch_size
     local_data_args.length_group_pool_batches = 16
     local_data_args.max_dataset_samples = (
@@ -840,7 +1143,7 @@ def train(
     stop_after_steps: int | None = None,
     per_device_train_batch_size: int | None = None,
     gradient_accumulation_steps: int | None = None,
-    use_torch_compile: bool = False,
+    use_torch_compile: bool = True,
     push_best: bool | None = None,
 ) -> dict[str, Any]:
     """Train or smoke-test the vi2en mmBERT diffusion model on 1x L40S.
@@ -935,6 +1238,7 @@ def train(
     if gradient_accumulation_steps is not None:
         train_args.gradient_accumulation_steps = int(gradient_accumulation_steps)
 
+    repo_id = getattr(data_args, "streaming_repo_id", None) or DEFAULT_DATASET_REPO_ID
     if smoke:
         train_args.max_steps = int(max_steps) if max_steps is not None else 500
         train_args.save_strategy = "steps"
@@ -943,17 +1247,35 @@ def train(
         train_args.eval_strategy = "no"
         train_args.do_eval = True
         train_args.load_best_model_at_end = False
-        data_args.max_dataset_samples = 8192
+        smoke_stage = _stage_dataset_dir(
+            repo_id=repo_id,
+            dest_dir=Path(SMOKE_DATA_DIR),
+            train_shard_limit=4,
+            include_dev=False,
+        )
+        print(f"[{run_id}] Smoke data staged: {json.dumps(smoke_stage)}", flush=True)
+        data_args.precomputed_data_dir = SMOKE_DATA_DIR
+        data_args.max_dataset_samples = None
         data_args.val_streaming_size = 200
         gen_args.oracle_length = True
-    elif max_steps is not None:
-        train_args.max_steps = int(max_steps)
+    else:
+        if max_steps is not None:
+            train_args.max_steps = int(max_steps)
+        if not getattr(data_args, "precomputed_data_dir", ""):
+            full_stage = _stage_dataset_dir(
+                repo_id=repo_id,
+                dest_dir=Path(FULL_DATA_DIR),
+                train_shard_limit=None,
+                include_dev=True,
+            )
+            print(f"[{run_id}] Full data staged: {json.dumps(full_stage)}", flush=True)
+            data_args.precomputed_data_dir = FULL_DATA_DIR
 
     report_to = _resolve_wandb_setting(train_args.report_to, run_id)
-    train_args.report_to = [report_to] if report_to != "none" else ["none"]
+    train_args.report_to = [report_to] if report_to != "none" else []
 
     # Length-grouped batching by (audio_len + target_len)
-    data_args.group_by_length = True
+    data_args.streaming_length_grouping = True
     data_args.length_group_batch_size = train_args.per_device_train_batch_size
     data_args.length_group_pool_batches = 16
 
@@ -989,7 +1311,11 @@ def train(
         def on_log(self, args, state, control, logs=None, **_kwargs):
             if logs is None:
                 return
-            entry = {"step": int(state.global_step), **logs}
+            entry = {
+                "step": int(state.global_step),
+                "elapsed_s": round(time.monotonic() - t_start, 2),
+                **logs,
+            }
             loss_history.append(entry)
             _append_jsonl(metrics_jsonl, entry)
             print(f"[{run_id}] {json.dumps(entry)}", flush=True)

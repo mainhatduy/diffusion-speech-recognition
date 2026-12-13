@@ -280,6 +280,7 @@ def test_verify_dataset_stats_column_only():
         "datasets/org/ds/data/train/shard_00001.parquet": _parquet_bytes(
             [8, 10], [7, 9]
         ),
+        "datasets/org/ds/data/dev/shard_00000.parquet": _parquet_bytes([6], [5]),
         "datasets/org/ds/data/validation/shard_00000.parquet": _parquet_bytes([5], [4]),
     }
 
@@ -297,6 +298,7 @@ def test_verify_dataset_stats_column_only():
             return_value=[
                 "data/train/shard_00000.parquet",
                 "data/train/shard_00001.parquet",
+                "data/dev/shard_00000.parquet",
                 "data/validation/shard_00000.parquet",
             ],
         ),
@@ -307,10 +309,100 @@ def test_verify_dataset_stats_column_only():
         )
 
     assert summary["train_shard_count"] == 2
+    assert summary["dev_shard_count"] == 1
     assert summary["validation_shard_count"] == 1
     assert summary["train_samples"] == 4
+    assert summary["dev_samples"] == 1
     assert summary["validation_samples"] == 1
-    assert summary["total_samples"] == 5
+    assert summary["total_samples"] == 6
     assert summary["train_stats"]["en_token_count"]["mean"] == 7.0
     assert summary["train_stats"]["en_token_count"]["max"] == 10
     assert abs(summary["train_stats"]["pearson_r"] - 1.0) < 1e-6
+
+
+def test_streaming_dataset_preserves_shards_and_epochs(tmp_path):
+    """Verify in-Python reservoir shuffle preserves HF shards and advances epoch."""
+    from datasets import load_dataset
+
+    helpers = _load_mmbert_test_helpers()
+    tok = helpers._make_pruned_tokenizer()
+    vi_en_id = tok.convert_tokens_to_ids("<vi_en>")
+    shard_paths = []
+    for s in range(2):
+        p = tmp_path / f"shard_{s:05d}.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "embedding_bytes": [
+                        np.ones((8, 768), dtype=np.float16).tobytes() for _ in range(4)
+                    ],
+                    "shape": [[8, 768] for _ in range(4)],
+                    "en_input_ids": [
+                        [tok.bos_token_id, 5, 6, 7, tok.eos_token_id] for _ in range(4)
+                    ],
+                    "vi_syllable_count": [3 for _ in range(4)],
+                    "en_token_count": [3 for _ in range(4)],
+                }
+            ),
+            p,
+        )
+        shard_paths.append(str(p))
+
+    hf_ds = load_dataset(
+        "parquet", data_files=shard_paths, streaming=True, split="train"
+    )
+    assert hf_ds.n_shards == 2
+    ds = StreamingVi2EnMmBertDataset(
+        args=SimpleNamespace(max_length=64),
+        hf_dataset=hf_ds,
+        tokenizer=tok,
+        vi_en_token_id=vi_en_id,
+        is_train=True,
+        buffer_size=4,
+        use_train_buffer=False,
+        group_by_length=False,
+    )
+    epoch0 = list(ds)
+    epoch1 = list(ds)
+    assert len(epoch0) == 8
+    assert len(epoch1) == 8
+    assert ds._epoch == 2
+    assert ds.hf_dataset.n_shards == 2
+
+
+def test_prefix_config_parses_l40s_settings():
+    """Verify configs/vi2en_mmbert_prefix.json parses tuned L40S settings cleanly."""
+    import json
+
+    from transformers import HfArgumentParser
+
+    from data.dd_data import DiscreteDiffusionDataArguments
+    from dd_generator import DiscreteDiffusionGeneratorArguments
+    from model.dd_model import DiscreteDiffusionModelArguments
+    from trainer.dd_trainer import DiscreteDiffusionTrainingArguments
+
+    cfg_path = PROJECT_ROOT / "configs" / "vi2en_mmbert_prefix.json"
+    with open(cfg_path, encoding="utf-8") as f:
+        raw = json.load(f)
+    raw["bf16"] = False
+    raw["bf16_full_eval"] = False
+    raw["use_cpu"] = True
+
+    parser = HfArgumentParser(
+        (
+            DiscreteDiffusionDataArguments,
+            DiscreteDiffusionModelArguments,
+            DiscreteDiffusionTrainingArguments,
+            DiscreteDiffusionGeneratorArguments,
+        )
+    )
+    data_args, _model_args, train_args, _gen_args = parser.parse_dict(raw)
+    assert data_args.streaming_length_grouping is True
+    assert not hasattr(train_args, "group_by_length")
+    assert train_args.per_device_train_batch_size == 64
+    assert train_args.gradient_accumulation_steps == 4
+    assert train_args.optim.value == "adamw_torch_fused"
+    assert train_args.dataloader_num_workers == 4
+    assert raw["dataloader_pin_memory"] is True
+    assert train_args.dataloader_prefetch_factor == 4
+    assert train_args.dataloader_persistent_workers is True

@@ -142,7 +142,7 @@ class DiscreteDiffusionDataArguments:
             "help": "Audio overlap duration in seconds for streaming augmentation."
         },
     )
-    group_by_length: bool = field(
+    streaming_length_grouping: bool = field(
         default=False,
         metadata={
             "help": "Group streaming samples into length-sorted pools by (audio_len + target_len)."

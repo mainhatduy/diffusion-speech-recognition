@@ -1,5 +1,6 @@
 """Custom Trainer, callbacks, and training arguments for discrete diffusion."""
 
+import json
 import math
 import os
 import threading
@@ -26,7 +27,11 @@ from transformers.utils import logging
 
 from data.sampler import TokenSizeDistributedLengthGroupSampler
 from dd_generator import DiscreteDiffusionGenerator
-from model.syllable_length_predictor import compute_canvas_length
+from model.syllable_length_predictor import (
+    calibrate_inference_buffer,
+    compute_canvas_length,
+    resolve_infer_buffer_params,
+)
 from utils import is_master
 
 
@@ -74,6 +79,12 @@ class DiscreteDiffusionTrainingArguments(DiscreteDiffusionArguments):
         default=False,
         metadata={
             "help": "Freeze generator weights and train only SyllableLengthPredictor."
+        },
+    )
+    length_coverage_target: float = field(
+        default=0.97,
+        metadata={
+            "help": "Target fraction of dev samples with canvas_len >= en_token_count + 1."
         },
     )
     wandb_project: str = field(
@@ -616,6 +627,13 @@ class DiscreteDiffusionTrainer(Trainer):
         # Good practice: save your training arguments together with the trained model
         os.makedirs(output_dir, exist_ok=True)
         torch.save(self.args, os.path.join(output_dir, "training_args.bin"))
+
+        raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+        if not isinstance(raw_model, PreTrainedModel) and (
+            getattr(getattr(raw_model, "args", None), "length_mode", "legacy")
+            == "syllable"
+        ):
+            _save_xlmr_checkpoint_config(raw_model, output_dir, self.args)
 
     def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
         """Run evaluation loop and compute metrics.
@@ -1542,10 +1560,10 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
         pred_en = infer_outputs["pred_en_len"]
 
         gen_args = getattr(self.generator, "args", None)
-        ratio = float(getattr(gen_args, "infer_buffer_ratio", 0.1))
-        buf_min = int(getattr(gen_args, "infer_buffer_min", 2))
-        max_tgt = int(
-            getattr(raw_model.args, "max_target_len", predictor.max_target_len)
+        ratio, buf_min, max_tgt = resolve_infer_buffer_params(
+            raw_model,
+            infer_buffer_ratio=getattr(gen_args, "infer_buffer_ratio", None),
+            infer_buffer_min=getattr(gen_args, "infer_buffer_min", None),
         )
 
         canvas_lens = torch.tensor(
@@ -1569,6 +1587,247 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
             loss.device
         )
         return (loss.detach(), preds, labels)
+
+    @torch.no_grad()
+    def collect_length_predictions(
+        self, dataset: Dataset
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Run ``SyllableLengthPredictor`` in inference mode over ``dataset``.
+
+        Args:
+            dataset: Evaluation/dev dataset yielding audio and target counts.
+
+        Returns:
+            Tuple of ``(pred_en_lens, true_en_lens)`` integer numpy arrays.
+        """
+        raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+        was_training = raw_model.training
+        raw_model.eval()
+        predictor = raw_model.syllable_length_predictor
+        pred_dtype = next(predictor.parameters()).dtype
+
+        dataloader = self.get_eval_dataloader(dataset)
+        pred_list: list[np.ndarray] = []
+        true_list: list[np.ndarray] = []
+
+        try:
+            for inputs in dataloader:
+                inputs = self._prepare_inputs(inputs)
+                net_input = inputs["net_input"]
+                audio_embeds, audio_mask = raw_model.encode_audio_for_length(
+                    audio_features=net_input.get("audio_features"),
+                    audio_attention_mask=net_input.get("audio_attention_mask"),
+                    precomputed_audio_embeds=net_input.get("precomputed_audio_embeds"),
+                    precomputed_audio_mask=net_input.get("precomputed_audio_mask"),
+                )
+                outputs = predictor(
+                    audio_embeds.to(dtype=pred_dtype),
+                    audio_mask,
+                    true_syllable_count=None,
+                )
+                true_en = self._resolve_true_en_count(
+                    inputs, raw_model, audio_embeds.device
+                )
+                pred_list.append(outputs["pred_en_len"].detach().cpu().numpy())
+                true_list.append(true_en.detach().cpu().numpy())
+        finally:
+            if was_training:
+                raw_model.train()
+
+        if not pred_list:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        return (
+            np.concatenate(pred_list, axis=0).astype(np.int64),
+            np.concatenate(true_list, axis=0).astype(np.int64),
+        )
+
+    def calibrate_buffer(
+        self,
+        dev_dataset: Dataset,
+        coverage_target: float | None = None,
+        save_checkpoint: bool = True,
+    ) -> dict[str, Any]:
+        """Calibrate inference buffer parameters on ``dev_dataset`` and persist to config.
+
+        Args:
+            dev_dataset: Held-out dev split (never ``data/validation``).
+            coverage_target: Optional override for ``args.length_coverage_target``.
+            save_checkpoint: Whether to save updated model & checkpoint config files.
+
+        Returns:
+            Calibration summary dictionary from :func:`calibrate_inference_buffer`.
+        """
+        raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+        predictor = getattr(raw_model, "syllable_length_predictor", None)
+        if predictor is None:
+            raise ValueError(
+                "calibrate_buffer requires syllable_length_predictor to be initialized."
+            )
+
+        target = float(
+            coverage_target
+            if coverage_target is not None
+            else getattr(self.args, "length_coverage_target", 0.97)
+        )
+        _, _, max_tgt = resolve_infer_buffer_params(raw_model)
+
+        pred_en, true_en = self.collect_length_predictions(dev_dataset)
+        result = calibrate_inference_buffer(
+            pred_en,
+            true_en,
+            coverage_target=target,
+            max_target_len=max_tgt,
+        )
+
+        chosen_ratio = result["chosen_ratio"]
+        chosen_min = result["chosen_min"]
+
+        if getattr(raw_model, "args", None) is not None:
+            raw_model.args.infer_buffer_ratio = chosen_ratio
+            raw_model.args.infer_buffer_min = chosen_min
+        if getattr(raw_model, "config", None) is not None:
+            raw_model.config.infer_buffer_ratio = chosen_ratio
+            raw_model.config.infer_buffer_min = chosen_min
+            raw_model.config.length_coverage_target = target
+        if (
+            self.generator is not None
+            and getattr(self.generator, "args", None) is not None
+        ):
+            self.generator.args.infer_buffer_ratio = chosen_ratio
+            self.generator.args.infer_buffer_min = chosen_min
+
+        if is_master():
+            print("\n" + "=" * 72)
+            print(
+                f"INFERENCE BUFFER CALIBRATION (dev N={result['num_samples']}, "
+                f"target={target:.2%}, reached={result['target_reached']})"
+            )
+            print(
+                f"  Chosen  (ratio={chosen_ratio:.2f}, min={chosen_min}): "
+                f"coverage={result['chosen_coverage']:.4f} ({result['chosen_coverage']:.2%}), "
+                f"mean_wasted_slots={result['chosen_mean_wasted_slots']:.4f}"
+            )
+            print(
+                f"  Default (ratio={result['default_ratio']:.2f}, min={result['default_min']}): "
+                f"coverage={result['default_coverage']:.4f} ({result['default_coverage']:.2%}), "
+                f"mean_wasted_slots={result['default_mean_wasted_slots']:.4f}"
+            )
+            print("=" * 72 + "\n")
+
+            if save_checkpoint:
+                self._persist_calibrated_buffer_config(raw_model, result)
+
+        return result
+
+    def _persist_calibrated_buffer_config(
+        self, raw_model: nn.Module, result: dict[str, Any]
+    ) -> None:
+        """Persist calibrated buffer settings to checkpoint and experiment configs."""
+        output_dir = self.args.output_dir
+        os.makedirs(output_dir, exist_ok=True)
+        self.save_model(output_dir)
+
+        candidate_dirs = [output_dir]
+        best_ckpt = getattr(self.state, "best_model_checkpoint", None)
+        if best_ckpt and os.path.isdir(best_ckpt) and best_ckpt not in candidate_dirs:
+            candidate_dirs.append(best_ckpt)
+
+        for target_dir in candidate_dirs:
+            if isinstance(raw_model, PreTrainedModel):
+                raw_model.config.save_pretrained(target_dir)
+            else:
+                _save_xlmr_checkpoint_config(raw_model, target_dir, self.args)
+            calib_path = os.path.join(target_dir, "length_calibration.json")
+            with open(calib_path, "w", encoding="utf-8") as f:
+                json.dump(result, f, indent=2)
+
+        args_json_path = os.path.join(output_dir, "args.json")
+        if os.path.isfile(args_json_path):
+            with open(args_json_path, encoding="utf-8") as f:
+                saved_args = json.load(f)
+            saved_args.setdefault("generator", {})
+            saved_args["generator"]["infer_buffer_ratio"] = result["chosen_ratio"]
+            saved_args["generator"]["infer_buffer_min"] = result["chosen_min"]
+            saved_args.setdefault("model", {})
+            saved_args["model"]["infer_buffer_ratio"] = result["chosen_ratio"]
+            saved_args["model"]["infer_buffer_min"] = result["chosen_min"]
+            saved_args.setdefault("train", {})
+            saved_args["train"]["length_coverage_target"] = result["coverage_target"]
+            with open(args_json_path, "w", encoding="utf-8") as f:
+                json.dump(saved_args, f, indent=4)
+
+
+def _save_xlmr_checkpoint_config(
+    raw_model: nn.Module, target_dir: str, train_args: Any = None
+) -> None:
+    """Write or update ``config.json`` in ``target_dir`` for ``DiscreteDiffusionXLMRModel``."""
+    from model.configuration_dlm import DiscreteDiffusionConfig
+
+    config_path = os.path.join(target_dir, "config.json")
+    model_args = getattr(raw_model, "args", None)
+    ratio, buf_min, max_tgt = resolve_infer_buffer_params(raw_model)
+    cov_target = float(
+        getattr(
+            train_args,
+            "length_coverage_target",
+            getattr(getattr(raw_model, "config", None), "length_coverage_target", 0.97),
+        )
+    )
+
+    if os.path.isfile(config_path):
+        with open(config_path, encoding="utf-8") as f:
+            cfg_dict = json.load(f)
+        cfg_dict["infer_buffer_ratio"] = ratio
+        cfg_dict["infer_buffer_min"] = buf_min
+        cfg_dict["length_coverage_target"] = cov_target
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(cfg_dict, f, indent=2)
+        return
+
+    backbone_cfg = (
+        raw_model.config.to_dict()
+        if hasattr(getattr(raw_model, "config", None), "to_dict")
+        else getattr(raw_model, "config", None)
+    )
+    dlm_cfg = DiscreteDiffusionConfig(
+        backbone_config=backbone_cfg,
+        num_diffusion_timesteps=getattr(model_args, "num_diffusion_timesteps", 50),
+        diffusion_type=getattr(model_args, "diffusion_type", "absorbing"),
+        attention_strategy=getattr(model_args, "attention_strategy", "full"),
+        vocab_pad_to_multiple=getattr(model_args, "vocab_pad_to_multiple", 1),
+        mask_token_id=getattr(raw_model, "mask_id", None),
+        bos_token_id=getattr(raw_model, "bos_id", None),
+        eos_token_id=getattr(raw_model, "eos_id", None),
+        pad_token_id=getattr(raw_model, "pad_id", None),
+        argmax_decoding=True,
+        pretrained_audio_encoder=getattr(model_args, "pretrained_audio_encoder", False),
+        audio_fusion_strategy=getattr(model_args, "audio_fusion_strategy", "prefix"),
+        tokenizer_type=getattr(model_args, "tokenizer_type", "pruned"),
+        use_modality_embedding=getattr(model_args, "use_modality_embedding", True),
+        use_train_buffer=getattr(model_args, "use_train_buffer", True),
+        train_buffer_ratio=getattr(model_args, "train_buffer_ratio", 0.25),
+        train_buffer_min=getattr(model_args, "train_buffer_min", 4),
+        length_mode=getattr(model_args, "length_mode", "syllable"),
+        max_syllables=getattr(model_args, "max_syllables", 128),
+        max_target_len=max_tgt,
+        syllable_length_nhead=getattr(model_args, "syllable_length_nhead", 4),
+        syllable_length_dropout=getattr(model_args, "syllable_length_dropout", 0.1),
+        infer_buffer_ratio=ratio,
+        infer_buffer_min=buf_min,
+        length_coverage_target=cov_target,
+        dataset_type=getattr(model_args, "dataset_type", "vi2en_mmbert"),
+        audio_encoder_name=getattr(
+            model_args,
+            "audio_encoder_name",
+            "UsefulSensors/moonshine-streaming-medium",
+        ),
+    )
+    dlm_cfg.auto_map = {
+        "AutoConfig": "configuration_dlm.DiscreteDiffusionConfig",
+        "AutoModel": "modeling_dlm.DiscreteDiffusionModel",
+        "AutoModelForMaskedLM": "modeling_dlm.DiscreteDiffusionModel",
+    }
+    dlm_cfg.to_json_file(config_path)
 
 
 # =============================================================================

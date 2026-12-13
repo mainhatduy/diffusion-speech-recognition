@@ -1,5 +1,6 @@
 """General utility functions and model checkpoint loading routines."""
 
+import json
 import math
 import os
 
@@ -108,7 +109,35 @@ def load_ckpt(model, ckpt_path, do_train=False):
 
         incompatible = model.load_state_dict(state_dict, strict=False)
         logger.info(incompatible)
+
+    _apply_checkpoint_buffer_config(model, ckpt_path)
     return model  # , tokenizer
+
+
+def _apply_checkpoint_buffer_config(model, ckpt_path: str) -> None:
+    """Restore calibrated ``infer_buffer_ratio`` / ``infer_buffer_min`` from checkpoint JSON."""
+    if not os.path.isdir(ckpt_path):
+        return
+    for filename in ("config.json", "length_calibration.json"):
+        cfg_file = os.path.join(ckpt_path, filename)
+        if not os.path.isfile(cfg_file):
+            continue
+        with open(cfg_file, encoding="utf-8") as f:
+            payload = json.load(f)
+        ratio = payload.get("infer_buffer_ratio", payload.get("chosen_ratio"))
+        buf_min = payload.get("infer_buffer_min", payload.get("chosen_min"))
+        if ratio is not None:
+            if getattr(model, "args", None) is not None:
+                model.args.infer_buffer_ratio = float(ratio)
+            if getattr(model, "config", None) is not None:
+                model.config.infer_buffer_ratio = float(ratio)
+        if buf_min is not None:
+            if getattr(model, "args", None) is not None:
+                model.args.infer_buffer_min = int(buf_min)
+            if getattr(model, "config", None) is not None:
+                model.config.infer_buffer_min = int(buf_min)
+        if ratio is not None or buf_min is not None:
+            return
 
 
 def _get_missing_special_tokens(tokenizer, tokenizer_pad_to_multiple):

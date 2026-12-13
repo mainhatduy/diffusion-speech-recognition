@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,6 +31,7 @@ from model.dd_model import (
 from model.modeling_dlm import DiscreteDiffusionModel
 from model.syllable_length_predictor import (
     SyllableLengthPredictor,
+    calibrate_inference_buffer,
     compute_canvas_length,
 )
 from trainer.dd_trainer import (
@@ -642,3 +644,297 @@ def test_length_stage_metrics_and_dataset_evaluation(tmp_path):
     ):
         assert key in eval_out
         assert math.isfinite(eval_out[key])
+
+
+def test_calibrate_inference_buffer_grid_search_and_fallback():
+    """Verify buffer search picks minimal mean waste reaching coverage_target and handles fallback."""
+    # Construct 100 samples where pred=5; 90 have true=5 (req=6), 10 have true=8 (req=9).
+    # Default (0.1, 2) gives canvas = ceil(5*1.1)+2 = 8 -> 90% coverage (< 97%).
+    # Minimum buffer reaching >= 97% has canvas=9 (ratio=0.0, min=4 -> 9, waste=2.7).
+    pred = np.full(100, 5, dtype=np.int64)
+    true = np.array([5] * 90 + [8] * 10, dtype=np.int64)
+
+    res = calibrate_inference_buffer(
+        pred, true, coverage_target=0.97, max_target_len=128
+    )
+    assert res["target_reached"] is True
+    assert res["num_samples"] == 100
+    assert math.isclose(res["default_coverage"], 0.90)
+    assert math.isclose(res["default_mean_wasted_slots"], 8.0 - (5 * 0.9 + 8 * 0.1 + 1))
+    assert res["chosen_coverage"] >= 0.97
+    chosen_canvas = compute_canvas_length(
+        5,
+        infer_buffer_ratio=res["chosen_ratio"],
+        infer_buffer_min=res["chosen_min"],
+        max_target_len=128,
+    )
+    assert chosen_canvas == 9
+    assert math.isclose(res["chosen_mean_wasted_slots"], 9.0 - 6.3)
+
+    # Lower target (0.85) allows smaller buffer (ratio=0.0, min=1 -> canvas=6, waste=-0.3).
+    res_low = calibrate_inference_buffer(
+        pred, true, coverage_target=0.85, max_target_len=128
+    )
+    assert res_low["target_reached"] is True
+    assert res_low["chosen_ratio"] == 0.0
+    assert res_low["chosen_min"] == 1
+    assert math.isclose(res_low["chosen_coverage"], 0.90)
+
+    # Unreachable target when error exceeds max grid buffer (pred=2, true=20 -> max grid canvas=ceil(2*1.5)+8=11 < 21).
+    res_unreach = calibrate_inference_buffer(
+        np.array([2, 2]), np.array([20, 20]), coverage_target=0.97, max_target_len=128
+    )
+    assert res_unreach["target_reached"] is False
+    assert res_unreach["chosen_coverage"] == 0.0
+
+    # Simulated linear baseline calibration recovers >= 97% coverage over default (0.1, 2).
+    rng = np.random.default_rng(42)
+    syl = rng.integers(3, 35, size=200)
+    noise = rng.integers(-2, 4, size=200)
+    true_en = np.maximum(1, np.round(0.98 * syl + 1.8 + noise)).astype(np.int64)
+    pred_lin = np.maximum(0, np.round(0.98 * syl + 1.8)).astype(np.int64)
+    res_lin = calibrate_inference_buffer(pred_lin, true_en, coverage_target=0.97)
+    assert res_lin["target_reached"] is True
+    assert res_lin["chosen_coverage"] >= 0.97
+    assert res_lin["default_coverage"] < res_lin["chosen_coverage"]
+
+    # Validation checks
+    with pytest.raises(ValueError):
+        calibrate_inference_buffer([], [], coverage_target=0.97)
+    with pytest.raises(ValueError):
+        calibrate_inference_buffer([1, 2], [1], coverage_target=0.97)
+    with pytest.raises(ValueError):
+        calibrate_inference_buffer([1], [1], coverage_target=1.5)
+
+
+def test_load_dev_data_never_falls_back_to_validation(tmp_path):
+    """Verify load_dev_data reads only data/dev and returns None when missing."""
+    tok = _make_pruned_tokenizer()
+    train_dir = tmp_path / "data" / "train"
+    val_dir = tmp_path / "data" / "validation"
+    train_dir.mkdir(parents=True)
+    val_dir.mkdir(parents=True)
+
+    emb = np.ones((4, 16), dtype=np.float16).tobytes()
+    en_ids = tok.encode("hello world", add_special_tokens=False)
+    row = {
+        "id": "val_only.wav",
+        "embedding_bytes": emb,
+        "shape": [4, 16],
+        "audio_length": 4,
+        "en_input_ids": en_ids,
+        "en_token_count": len(en_ids),
+        "vi_text": "xin chào",
+        "vi_syllable_count": 2,
+    }
+    pq.write_table(pa.Table.from_pylist([row]), train_dir / "shard_00000.parquet")
+    pq.write_table(pa.Table.from_pylist([row]), val_dir / "shard_00000.parquet")
+
+    data_args = SimpleNamespace(
+        precomputed_data_dir=str(tmp_path),
+        max_length=64,
+        streaming_buffer_size=0,
+        val_streaming_size=5,
+        dev_streaming_size=None,
+        max_dataset_samples=None,
+        use_train_buffer=True,
+        train_buffer_ratio=0.25,
+        train_buffer_min=4,
+    )
+    assert StreamingVi2EnMmBertDataset.load_dev_data(data_args, tok) is None
+
+    dev_dir = tmp_path / "data" / "dev"
+    dev_dir.mkdir(parents=True)
+    dev_en_ids = tok.encode("hello world good morning", add_special_tokens=False)
+    dev_row = {
+        "id": "dev_sample.wav",
+        "embedding_bytes": emb,
+        "shape": [4, 16],
+        "audio_length": 4,
+        "en_input_ids": dev_en_ids,
+        "en_token_count": len(dev_en_ids),
+        "vi_text": "xin chào thế giới",
+        "vi_syllable_count": 4,
+    }
+    pq.write_table(pa.Table.from_pylist([dev_row]), dev_dir / "shard_00000.parquet")
+
+    dev_ds = StreamingVi2EnMmBertDataset.load_dev_data(data_args, tok)
+    assert dev_ds is not None
+    dev_items = list(dev_ds)
+    assert len(dev_items) == 1
+    assert dev_items[0]["en_token_count"] == len(dev_en_ids)
+    assert dev_items[0]["vi_syllable_count"] == 4
+
+
+@patch("transformers.MoonshineStreamingModel")
+def test_calibrate_buffer_trainer_persists_checkpoint_config_and_auto_inference(
+    mock_moonshine_cls, tmp_path
+):
+    """Verify calibration updates checkpoint config and inference uses it automatically."""
+    from transformers import AutoConfig as RealAutoConfig
+
+    real_from_pretrained = RealAutoConfig.from_pretrained
+
+    def _autoconfig_side_effect(name, *args, **kwargs):
+        if "moonshine" in str(name):
+            return _TinyAudioConfig(hidden_size=16)
+        return real_from_pretrained(name, *args, **kwargs)
+
+    mock_moonshine_cls.return_value = _TinyMoonshineModel()
+
+    tok = _make_pruned_tokenizer()
+    dev_dir = tmp_path / "data" / "dev"
+    dev_dir.mkdir(parents=True)
+    emb = np.ones((4, 16), dtype=np.float16).tobytes()
+    en_ids = tok.encode(
+        "hello world good morning test sentence", add_special_tokens=False
+    )
+    rows = [
+        {
+            "id": f"dev_{i}.wav",
+            "embedding_bytes": emb,
+            "shape": [4, 16],
+            "audio_length": 4,
+            "en_input_ids": en_ids,  # len=6 -> required canvas = 7
+            "en_token_count": len(en_ids),
+            "vi_text": "xin chào thế giới",
+            "vi_syllable_count": 4,
+        }
+        for i in range(4)
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), dev_dir / "shard_00000.parquet")
+
+    data_args = SimpleNamespace(
+        precomputed_data_dir=str(tmp_path),
+        max_length=64,
+        streaming_buffer_size=0,
+        val_streaming_size=4,
+        dev_streaming_size=None,
+        max_dataset_samples=None,
+        use_train_buffer=True,
+        train_buffer_ratio=0.25,
+        train_buffer_min=4,
+    )
+    dev_ds = StreamingVi2EnMmBertDataset.load_dev_data(data_args, tok)
+
+    out_dir = tmp_path / "calib_out"
+    out_dir.mkdir()
+    with open(out_dir / "args.json", "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "data": {"dataset_type": "vi2en_mmbert"},
+                "generator": {"infer_buffer_ratio": 0.1, "infer_buffer_min": 2},
+                "model": {"length_mode": "syllable"},
+                "train": {"length_coverage_target": 0.97},
+            },
+            f,
+        )
+
+    model = _build_tiny_xlmr_model(tok, length_mode="syllable", max_target_len=16)
+    # Force constant pred_en_len=3: default (0.1, 2) -> ceil(3.3)+2=6 < 7 (0% coverage).
+    # Smallest buffer reaching >=97% is (0.0, 4) -> 3+4=7 (100% coverage, waste=0).
+    with torch.no_grad():
+        model.syllable_length_predictor.en_length_head[-1].weight.zero_()
+        model.syllable_length_predictor.en_length_head[-1].bias.fill_(-20.0)
+        model.syllable_length_predictor.en_length_head[-1].bias[3] = 20.0
+    model.configure_length_training(True)
+
+    collator = DiscreteDiffusionDataCollator(
+        bos_id=tok.bos_token_id, eos_id=tok.eos_token_id, pad_id=tok.pad_token_id
+    )
+    train_args = DiscreteDiffusionTrainingArguments(
+        output_dir=str(out_dir),
+        per_device_eval_batch_size=2,
+        report_to="none",
+        use_cpu=True,
+        length_training_stage=True,
+        length_coverage_target=0.97,
+    )
+    gen = DiscreteDiffusionGenerator(
+        DiscreteDiffusionGeneratorArguments(oracle_length=False), tokenizer=tok
+    )
+    trainer = SyllableLengthTrainer(
+        model=model,
+        args=train_args,
+        eval_dataset=dev_ds,
+        generator=gen,
+        data_collator=collator,
+        tokenizer=tok,
+    )
+
+    calib = trainer.calibrate_buffer(dev_ds, coverage_target=0.97, save_checkpoint=True)
+    assert calib["target_reached"] is True
+    assert calib["default_coverage"] == 0.0
+    assert calib["chosen_coverage"] == 1.0
+    assert calib["chosen_ratio"] == 0.0
+    assert calib["chosen_min"] == 4
+    assert calib["chosen_mean_wasted_slots"] == 0.0
+
+    # Verify config.json, length_calibration.json, and args.json were updated.
+    with open(out_dir / "config.json", encoding="utf-8") as f:
+        saved_cfg = json.load(f)
+    assert saved_cfg["infer_buffer_ratio"] == 0.0
+    assert saved_cfg["infer_buffer_min"] == 4
+    assert saved_cfg["length_coverage_target"] == 0.97
+
+    with open(out_dir / "args.json", encoding="utf-8") as f:
+        saved_args = json.load(f)
+    assert saved_args["generator"]["infer_buffer_ratio"] == 0.0
+    assert saved_args["generator"]["infer_buffer_min"] == 4
+
+    with open(out_dir / "length_calibration.json", encoding="utf-8") as f:
+        saved_calib = json.load(f)
+    assert saved_calib["chosen_min"] == 4
+
+    # Reload into a fresh model with default args and verify inference uses calibrated buffer automatically.
+    fresh_xlmr = _build_tiny_xlmr_model(tok, length_mode="syllable", max_target_len=16)
+    load_ckpt(fresh_xlmr, str(out_dir), do_train=False)
+    assert fresh_xlmr.args.infer_buffer_ratio == 0.0
+    assert fresh_xlmr.args.infer_buffer_min == 4
+
+    vi_en_id = tok.convert_tokens_to_ids("<vi_en>")
+    prefix = torch.tensor([[vi_en_id, tok.bos_token_id]], dtype=torch.long)
+    prefix_mask = torch.tensor([[True, True]])
+    audio_embeds = torch.randn(1, 4, 16)
+    audio_mask = torch.ones(1, 4, dtype=torch.int)
+    _, dec_out = fresh_xlmr.initialize_decode_samples(
+        prefix,
+        prefix_mask,
+        prefix_mask,
+        oracle_length=False,
+        precomputed_audio_embeds=audio_embeds,
+        precomputed_audio_mask=audio_mask,
+    )
+    assert dec_out.output_tokens.shape == (1, 2 + 7)
+
+    # Also verify HF DiscreteDiffusionModel.from_pretrained loads calibrated config.json automatically.
+    with patch(
+        "transformers.AutoConfig.from_pretrained", side_effect=_autoconfig_side_effect
+    ):
+        hf_model = _build_tiny_hf_dlm_model(
+            tok,
+            length_mode="syllable",
+            max_target_len=16,
+            infer_buffer_ratio=0.0,
+            infer_buffer_min=4,
+        ).eval()
+        with torch.no_grad():
+            hf_model.syllable_length_predictor.en_length_head[-1].weight.zero_()
+            hf_model.syllable_length_predictor.en_length_head[-1].bias.fill_(-20.0)
+            hf_model.syllable_length_predictor.en_length_head[-1].bias[3] = 20.0
+        hf_dir = tmp_path / "hf_calibrated"
+        hf_model.save_pretrained(hf_dir)
+        tok.save_pretrained(hf_dir)
+
+        restored_hf = DiscreteDiffusionModel.from_pretrained(hf_dir).eval()
+        assert restored_hf.config.infer_buffer_ratio == 0.0
+        assert restored_hf.config.infer_buffer_min == 4
+        _, hf_dec = restored_hf.initialize_decode_samples(
+            prefix,
+            prefix_mask,
+            prefix_mask,
+            oracle_length=False,
+            precomputed_audio_embeds=audio_embeds,
+            precomputed_audio_mask=audio_mask,
+        )
+        assert hf_dec.output_tokens.shape == (1, 2 + 7)

@@ -8,10 +8,18 @@ log-duration features to predict the target English token count.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+DEFAULT_BUFFER_RATIO_GRID: tuple[float, ...] = tuple(
+    round(0.05 * idx, 2) for idx in range(11)
+)
+DEFAULT_BUFFER_MIN_GRID: tuple[int, ...] = tuple(range(9))
 
 
 def compute_canvas_length(
@@ -44,6 +52,181 @@ def compute_canvas_length(
         infer_buffer_min
     )
     return max(1, min(int(max_target_len), raw_len))
+
+
+def _evaluate_buffer_pair(
+    pred_arr: np.ndarray,
+    true_arr: np.ndarray,
+    ratio: float,
+    buf_min: int,
+    max_target_len: int,
+) -> tuple[float, float]:
+    """Compute coverage rate and mean wasted slots for one ``(ratio, buf_min)`` pair."""
+    clamped_pred = np.maximum(0, pred_arr)
+    canvas = np.array(
+        [
+            compute_canvas_length(
+                int(p),
+                infer_buffer_ratio=ratio,
+                infer_buffer_min=buf_min,
+                max_target_len=max_target_len,
+            )
+            for p in clamped_pred
+        ],
+        dtype=np.int64,
+    )
+    required = true_arr + 1
+    coverage = float(np.mean(canvas >= required))
+    mean_wasted = float(np.mean(canvas - required))
+    return coverage, mean_wasted
+
+
+def calibrate_inference_buffer(
+    pred_en_lens: Sequence[int] | np.ndarray | torch.Tensor,
+    true_en_lens: Sequence[int] | np.ndarray | torch.Tensor,
+    coverage_target: float = 0.97,
+    max_target_len: int = 128,
+    ratio_grid: Sequence[float] | None = None,
+    min_grid: Sequence[int] | None = None,
+    default_pair: tuple[float, int] = (0.1, 2),
+) -> dict[str, Any]:
+    """Find the smallest-waste buffer reaching ``coverage_target`` on dev predictions.
+
+    Searches over ``ratio_grid`` (default ``0.00..0.50`` step ``0.05``) and
+    ``min_grid`` (default ``0..8``), where ``canvas_len >= en_token_count + 1``
+    counts as covered (including EOS). Among pairs meeting ``coverage >=
+    coverage_target``, selects the pair with minimum mean wasted slots
+    (``mean(canvas_len - (en_token_count + 1))``). If no pair meets the target,
+    selects the pair with highest coverage and breaks ties by lowest mean waste.
+
+    Args:
+        pred_en_lens: Predicted English content token lengths ``[N]``.
+        true_en_lens: Ground-truth English content token lengths ``[N]``.
+        coverage_target: Minimum required fraction of covered samples in ``[0, 1]``.
+        max_target_len: Maximum allowed canvas length for clipping.
+        ratio_grid: Multiplicative buffer ratio candidates.
+        min_grid: Additive minimum buffer slot candidates.
+        default_pair: Reference ``(infer_buffer_ratio, infer_buffer_min)`` pair.
+
+    Returns:
+        Dictionary containing chosen and default buffer parameters, coverage
+        rates, mean wasted slots, ``coverage_target``, ``target_reached``, and
+        ``num_samples``.
+
+    Raises:
+        ValueError: If inputs are empty, differ in length, or ``coverage_target``
+            is outside ``[0, 1]``.
+    """
+    if not (0.0 <= float(coverage_target) <= 1.0):
+        raise ValueError(f"coverage_target must be in [0, 1], got {coverage_target!r}.")
+    if max_target_len < 1:
+        raise ValueError(f"max_target_len must be >= 1, got {max_target_len}")
+
+    pred_arr = np.asarray(
+        pred_en_lens.detach().cpu().tolist()
+        if isinstance(pred_en_lens, torch.Tensor)
+        else pred_en_lens,
+        dtype=np.int64,
+    ).reshape(-1)
+    true_arr = np.asarray(
+        true_en_lens.detach().cpu().tolist()
+        if isinstance(true_en_lens, torch.Tensor)
+        else true_en_lens,
+        dtype=np.int64,
+    ).reshape(-1)
+
+    if pred_arr.size == 0 or pred_arr.size != true_arr.size:
+        raise ValueError(
+            f"pred_en_lens (N={pred_arr.size}) and true_en_lens (N={true_arr.size}) "
+            "must be non-empty and equal in length."
+        )
+
+    ratios = list(DEFAULT_BUFFER_RATIO_GRID if ratio_grid is None else ratio_grid)
+    mins = [int(m) for m in (DEFAULT_BUFFER_MIN_GRID if min_grid is None else min_grid)]
+    if not ratios or not mins:
+        raise ValueError("ratio_grid and min_grid must be non-empty.")
+
+    feasible: list[tuple[float, float, float, int, float]] = []
+    all_candidates: list[tuple[float, float, float, int, float]] = []
+
+    for ratio in ratios:
+        r_val = float(ratio)
+        for m_val in mins:
+            cov, waste = _evaluate_buffer_pair(
+                pred_arr, true_arr, r_val, m_val, max_target_len
+            )
+            if cov + 1e-12 >= float(coverage_target):
+                feasible.append((round(waste, 12), -round(cov, 12), r_val, m_val, cov))
+            all_candidates.append(
+                (-round(cov, 12), round(waste, 12), r_val, m_val, cov)
+            )
+
+    if feasible:
+        feasible.sort()
+        waste_rounded, _, chosen_ratio, chosen_min, chosen_cov = feasible[0]
+        chosen_cov, chosen_waste = _evaluate_buffer_pair(
+            pred_arr, true_arr, chosen_ratio, chosen_min, max_target_len
+        )
+        _ = waste_rounded
+        target_reached = True
+    else:
+        all_candidates.sort()
+        _, _, chosen_ratio, chosen_min, chosen_cov = all_candidates[0]
+        chosen_cov, chosen_waste = _evaluate_buffer_pair(
+            pred_arr, true_arr, chosen_ratio, chosen_min, max_target_len
+        )
+        target_reached = False
+
+    def_ratio = float(default_pair[0])
+    def_min = int(default_pair[1])
+    def_cov, def_waste = _evaluate_buffer_pair(
+        pred_arr, true_arr, def_ratio, def_min, max_target_len
+    )
+
+    return {
+        "chosen_ratio": float(chosen_ratio),
+        "chosen_min": int(chosen_min),
+        "chosen_coverage": float(chosen_cov),
+        "chosen_mean_wasted_slots": float(chosen_waste),
+        "default_ratio": def_ratio,
+        "default_min": def_min,
+        "default_coverage": float(def_cov),
+        "default_mean_wasted_slots": float(def_waste),
+        "coverage_target": float(coverage_target),
+        "target_reached": target_reached,
+        "num_samples": int(true_arr.size),
+    }
+
+
+def resolve_infer_buffer_params(
+    model: nn.Module,
+    infer_buffer_ratio: float | None = None,
+    infer_buffer_min: int | None = None,
+) -> tuple[float, int, int]:
+    """Resolve ``(infer_buffer_ratio, infer_buffer_min, max_target_len)`` from model configs.
+
+    Explicit arguments take precedence over ``model.args``, which takes
+    precedence over ``model.config``, falling back to ``(0.1, 2, 128)``.
+    """
+    cfg_args = getattr(model, "args", None)
+    cfg_conf = getattr(model, "config", None)
+
+    def _pick(name: str, explicit: Any, default: Any) -> Any:
+        if explicit is not None:
+            return explicit
+        for cfg in (cfg_args, cfg_conf):
+            if cfg is not None:
+                val = getattr(cfg, name, None)
+                if val is not None:
+                    return val
+        return default
+
+    predictor = getattr(model, "syllable_length_predictor", None)
+    default_max_tgt = predictor.max_target_len if predictor is not None else 128
+    ratio = float(_pick("infer_buffer_ratio", infer_buffer_ratio, 0.1))
+    buf_min = int(_pick("infer_buffer_min", infer_buffer_min, 2))
+    max_tgt = int(_pick("max_target_len", None, default_max_tgt))
+    return ratio, buf_min, max_tgt
 
 
 class SyllableLengthPredictor(nn.Module):
@@ -403,18 +586,11 @@ def build_syllable_decode_samples(
             "(ensure length_mode='syllable')."
         )
 
-    cfg = getattr(model, "args", None) or getattr(model, "config", None)
-    ratio = float(
-        infer_buffer_ratio
-        if infer_buffer_ratio is not None
-        else getattr(cfg, "infer_buffer_ratio", 0.1)
+    ratio, buf_min, max_tgt = resolve_infer_buffer_params(
+        model,
+        infer_buffer_ratio=infer_buffer_ratio,
+        infer_buffer_min=infer_buffer_min,
     )
-    buf_min = int(
-        infer_buffer_min
-        if infer_buffer_min is not None
-        else getattr(cfg, "infer_buffer_min", 2)
-    )
-    max_tgt = int(getattr(cfg, "max_target_len", predictor.max_target_len))
 
     with torch.no_grad():
         audio_embeds, audio_mask = project_audio_for_length(

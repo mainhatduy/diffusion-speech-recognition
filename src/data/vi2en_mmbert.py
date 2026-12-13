@@ -187,6 +187,120 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         return bool(use_buf), float(ratio), int(min_slots)
 
     @staticmethod
+    def _resolve_source_and_dtype(args):
+        """Resolve local data directory (or HF repo) and embedding ``save_dtype``."""
+        hf_token = getattr(args, "hf_token", None) or os.getenv("HF_TOKEN")
+        local_dir = getattr(args, "precomputed_data_dir", "") or ""
+        if (
+            not local_dir
+            and getattr(args, "data_path", "")
+            and os.path.exists(args.data_path)
+        ):
+            local_dir = args.data_path
+
+        save_dtype = np.float16
+        if local_dir and os.path.exists(local_dir):
+            meta_path = os.path.join(local_dir, "metadata.json")
+            if os.path.isfile(meta_path):
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                save_dtype = (
+                    np.float16
+                    if meta.get("save_dtype", "float16") == "float16"
+                    else np.float32
+                )
+            return local_dir, None, hf_token, save_dtype
+
+        repo_id = getattr(
+            args, "streaming_repo_id", "aiai-laboratory/vietspeech-vi2en-mmbert"
+        )
+        try:
+            meta_file = hf_hub_download(
+                repo_id=repo_id,
+                filename="metadata.json",
+                repo_type="dataset",
+                token=hf_token,
+            )
+            with open(meta_file, encoding="utf-8") as f:
+                meta = json.load(f)
+            save_dtype = (
+                np.float16
+                if meta.get("save_dtype", "float16") == "float16"
+                else np.float32
+            )
+        except Exception:  # noqa: BLE001
+            save_dtype = np.float16
+        return "", repo_id, hf_token, save_dtype
+
+    @staticmethod
+    def load_dev_data(args, tokenizer, model_args=None):
+        """Load the ``data/dev`` split for buffer calibration without touching validation.
+
+        Returns ``None`` when no ``data/dev/*.parquet`` files exist so callers
+        never accidentally calibrate on the held-out ``data/validation`` split.
+        """
+        tokenizer.model_max_length = args.max_length
+        logging.getLogger("transformers.tokenization_utils_base").setLevel(
+            logging.ERROR
+        )
+        vi_en_id = tokenizer.convert_tokens_to_ids("<vi_en>")
+        if vi_en_id is None or vi_en_id == tokenizer.unk_token_id:
+            raise RuntimeError("Task token '<vi_en>' was not found in tokenizer vocab.")
+
+        _use_buf, buf_ratio, buf_min = (
+            StreamingVi2EnMmBertDataset._resolve_buffer_settings(args, model_args)
+        )
+        local_dir, repo_id, hf_token, save_dtype = (
+            StreamingVi2EnMmBertDataset._resolve_source_and_dtype(args)
+        )
+
+        if local_dir:
+            dev_files = sorted(
+                glob.glob(os.path.join(local_dir, "data", "dev", "*.parquet"))
+                or glob.glob(os.path.join(local_dir, "dev", "*.parquet"))
+            )
+        else:
+            repo_files = set(
+                list_repo_files(repo_id=repo_id, repo_type="dataset", token=hf_token)
+            )
+            dev_files = sorted(
+                f"hf://datasets/{repo_id}/{f}"
+                for f in repo_files
+                if f.startswith("data/dev/") and f.endswith(".parquet")
+            )
+
+        if not dev_files:
+            return None
+
+        dev_hf = load_dataset(
+            "parquet", data_files=dev_files, streaming=True, split="train"
+        )
+        dev_cap = getattr(args, "dev_streaming_size", None)
+        max_dataset_samples = getattr(args, "max_dataset_samples", None)
+        if dev_cap is not None and max_dataset_samples is not None:
+            eval_cap = min(int(dev_cap), int(max_dataset_samples))
+        elif dev_cap is not None:
+            eval_cap = int(dev_cap)
+        elif max_dataset_samples is not None:
+            eval_cap = int(max_dataset_samples)
+        else:
+            eval_cap = None
+
+        return StreamingVi2EnMmBertDataset(
+            args=args,
+            hf_dataset=dev_hf,
+            tokenizer=tokenizer,
+            vi_en_token_id=vi_en_id,
+            save_dtype=save_dtype,
+            is_train=False,
+            buffer_size=0,
+            max_samples=eval_cap,
+            use_train_buffer=False,
+            train_buffer_ratio=buf_ratio,
+            train_buffer_min=buf_min,
+        )
+
+    @staticmethod
     def load_data(args, tokenizer, train=True, valid=True, test=False, model_args=None):
         """Load train/validation/test splits from local directory or HF Hub."""
         tokenizer.model_max_length = args.max_length
@@ -204,21 +318,13 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         buffer_size = int(getattr(args, "streaming_buffer_size", 1000))
         val_samples = int(getattr(args, "val_streaming_size", 500))
         max_dataset_samples = getattr(args, "max_dataset_samples", None)
-        hf_token = getattr(args, "hf_token", None) or os.getenv("HF_TOKEN")
-
-        local_dir = getattr(args, "precomputed_data_dir", "") or ""
-        if (
-            not local_dir
-            and getattr(args, "data_path", "")
-            and os.path.exists(args.data_path)
-        ):
-            local_dir = args.data_path
-
-        save_dtype = np.float16
+        local_dir, repo_id, hf_token, save_dtype = (
+            StreamingVi2EnMmBertDataset._resolve_source_and_dtype(args)
+        )
         train_hf = None
         val_hf = None
 
-        if local_dir and os.path.exists(local_dir):
+        if local_dir:
             train_files = sorted(
                 glob.glob(os.path.join(local_dir, "data", "train", "*.parquet"))
                 or glob.glob(os.path.join(local_dir, "train", "*.parquet"))
@@ -232,15 +338,6 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
                 raise FileNotFoundError(
                     f"No training Parquet files found in '{local_dir}'."
                 )
-            meta_path = os.path.join(local_dir, "metadata.json")
-            if os.path.isfile(meta_path):
-                with open(meta_path, encoding="utf-8") as f:
-                    meta = json.load(f)
-                save_dtype = (
-                    np.float16
-                    if meta.get("save_dtype", "float16") == "float16"
-                    else np.float32
-                )
             train_hf = load_dataset(
                 "parquet", data_files=train_files, streaming=True, split="train"
             )
@@ -252,26 +349,6 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
                 else train_hf
             )
         else:
-            repo_id = getattr(
-                args, "streaming_repo_id", "aiai-laboratory/vietspeech-vi2en-mmbert"
-            )
-            try:
-                meta_file = hf_hub_download(
-                    repo_id=repo_id,
-                    filename="metadata.json",
-                    repo_type="dataset",
-                    token=hf_token,
-                )
-                with open(meta_file, encoding="utf-8") as f:
-                    meta = json.load(f)
-                save_dtype = (
-                    np.float16
-                    if meta.get("save_dtype", "float16") == "float16"
-                    else np.float32
-                )
-            except Exception:  # noqa: BLE001
-                save_dtype = np.float16
-
             repo_files = set(
                 list_repo_files(repo_id=repo_id, repo_type="dataset", token=hf_token)
             )

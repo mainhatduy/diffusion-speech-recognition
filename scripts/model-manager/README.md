@@ -83,7 +83,7 @@ uv run python scripts/model-manager/load_checkpoint.py --repo_id aiai-laboratory
 ---
 
 ### 5. `eval_val.py`
-Runs validation dataset evaluation to measure the performance and accuracy of the Discrete Diffusion Speech Translation model. The script evaluates speech translation from Vietnamese audio to three target languages (English, Chinese, Korean) using BLEU-n gram metrics (BLEU-1, BLEU-2, BLEU-3, BLEU-4) and measures inference performance (inference time per sample, Real-Time Factor).
+Runs validation dataset evaluation to measure the performance and accuracy of the Discrete Diffusion Speech Translation model using BLEU-n gram metrics (BLEU-1, BLEU-2, BLEU-3, BLEU-4) and inference timing metrics. Note that the script currently defaults to the legacy VietSpeech validation set and `--tasks english,chinese,korean`; pass `--tasks english` to evaluate only the in-scope `vi -> en` direction.
 
 To speed up execution on large datasets, the script supports **Batching**, **Task Selection**, and GPU compilation optimization via `torch.compile`.
 

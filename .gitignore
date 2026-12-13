@@ -165,6 +165,7 @@ models/*.pth
 models/*.ckpt
 checkpoints/
 logs/
+.log/
 tb_logs/
 runs/
 outputs/
@@ -176,10 +177,11 @@ wandb/
 
 precomputed_data/*
 
-# Allow committing .agents/rules
+# Allow committing agent rules and skills
 !/.agents/
 /.agents/*
 !/.agents/rules/
+!/.agents/skills/
 
 *.onnx
 *.safetensors

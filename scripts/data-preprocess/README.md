@@ -53,7 +53,7 @@ uv run python scripts/data-preprocess/convert_npy_to_parquet.py
 ---
 
 ### 5. `extract_validation.py`
-Used to extract the validation split from the original `aiai-laboratory/vietspeech-train-translated` dataset using the same split configuration as in the training phase (shuffle seed=42, test_size=0.01). This validation set contains full labels for all 4 languages (Vietnamese, English, Chinese, Korean) with matching IDs. The result is saved as a Parquet file and can optionally be uploaded directly to Hugging Face.
+Used to extract the validation split from the legacy `aiai-laboratory/vietspeech-train-translated` dataset using the same split configuration as in the training phase (shuffle seed=42, test_size=0.01). The current script preserves the legacy 4-language columns (Vietnamese, English, Chinese, Korean) with matching IDs. The result is saved as a Parquet file and can optionally be uploaded directly to Hugging Face.
 
 **Usage:**
 ```bash
@@ -68,3 +68,7 @@ uv run python scripts/data-preprocess/extract_validation.py \
 
 > [!IMPORTANT]
 > You must configure `HF_TOKEN` in your `.env` file or environment variables to download the raw dataset and upload the resulting file to the Hugging Face Hub.
+
+### 6. `prepare_feasibility_cn_en.py` *(Legacy / Out of Scope)*
+
+Downloads a pinned CoVoST2 Chinese → English mirror and converts audio to mono 16 kHz PCM_16 WAV. This script is unrelated to the current offline `en -> vi` and `vi -> en` speech translation goal and is left in place only pending code cleanup.

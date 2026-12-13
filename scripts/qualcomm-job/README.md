@@ -1,6 +1,9 @@
 # Qualcomm AI Hub Job Submission and Optimization Scripts
 
-This directory contains the scripts and tooling used to optimize, package, verify, and run benchmark/inference jobs for the Discrete Diffusion Speech Translation model on Qualcomm Snapdragon Neural Processing Units (NPUs) using the Qualcomm AI Hub API.
+> [!NOTE]
+> **Legacy / Out of Scope:** Qualcomm Snapdragon NPU deployment and edge benchmarking are out of scope for the current project goal (offline `en -> vi` and `vi -> en` speech translation). These scripts are kept only pending code cleanup.
+
+This directory contains legacy scripts and tooling used to optimize, package, verify, and run benchmark/inference jobs for the Discrete Diffusion Speech Translation model on Qualcomm Snapdragon Neural Processing Units (NPUs) using the Qualcomm AI Hub API.
 
 ---
 
@@ -24,7 +27,6 @@ scripts/qualcomm-job/
 │   ├── test_full_inference.py  # Iterative on-device inference via AI Hub API
 │   ├── test_inference_multi_chipset.py # Multi-device concurrent benchmarking
 │   └── run_benchmark.sh      # Bash script to run single-device benchmark
-├── documents/                # Execution logs and reference documents
 └── utils.py                  # Common utilities for audio, token, and API management
 ```
 

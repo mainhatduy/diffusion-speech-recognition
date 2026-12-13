@@ -1,168 +1,117 @@
 # Diffusion Speech Recognition
 
-<img width="1475" height="899" alt="image" src="https://github.com/user-attachments/assets/7a8194ed-d240-4bbc-8b7c-651a870dbce9" />
-A speech recognition and translation project using Discrete Diffusion Models to translate spoken Vietnamese into multiple target languages (English, Chinese, and Korean).
+Offline (non-streaming) speech translation using Discrete Diffusion Models.
 
-Technical Report:  [DiffusPeak Technical Teport](https://drive.google.com/file/d/1n-Iu1oxtDdeW_mhTzdTuLbpnmkkiVNK6)
----
+## Project Goal
 
-## Methodology
+Train an **offline (non-streaming)** speech translation model for two directions:
 
-### Data
+- **English audio → Vietnamese text** (`en -> vi`)
+- **Vietnamese audio → English text** (`vi -> en`)
 
-The training data is based on the following resources:
-* **Base Dataset**: [VietSpeech Dataset](https://huggingface.co/datasets/NhutP/VietSpeech)
-* **Translation Process**: We use a translation model to translate from Vietnamese into other target languages.
-* **Translation Model**: [tencent/Hy-MT2-30B-A3B](https://huggingface.co/tencent/Hy-MT2-30B-A3B)
-* **Translated Text Dataset**: [vietspeech-train-translated](https://huggingface.co/datasets/aiai-laboratory/vietspeech-train-translated)
-* **Target Languages**: Translated into 3 languages: English (`en`), Chinese (`cn`), and Korean (`ko`).
+### Out of Scope
 
-### Model Architecture
+- Streaming speech translation / live real-time inference
+- Legacy DiffusPeak technical report targets and competition decks
+- Other language pairs (such as Chinese `zh`/`cn` or Korean `ko`)
+- Edge / Qualcomm Snapdragon NPU deployment targets
 
-The architecture consists of two primary components:
-* **Backbone Architecture**: Diffusion Language Model (for details, see: [arXiv:2502.09992](https://arxiv.org/abs/2502.09992), [arXiv:2508.15487](https://arxiv.org/abs/2508.15487), and the [OpenReview Forum](https://openreview.net/forum?id=6WnBITpnzD)).
-* **Audio Encoder**: [Moonshine Streaming Medium](https://huggingface.co/UsefulSensors/moonshine-streaming-medium)
+> [!NOTE]
+> The current Python source code, datasets, and config files still contain legacy defaults (for example, VietSpeech multi-task `<vi_en>`, `<vi_zh>`, `<vi_ko>` loaders, Hugging Face dataset-streaming configs, and `scripts/qualcomm-job/`). This documentation reflects the simplified project goal; migrating or removing legacy code/configs is tracked separately.
 
 ---
 
-## Result
+## Repository Layout
 
-### Benchmark
-
-Model performance is benchmarked on the following validation set:
-* **Validation Set**: [vietspeech-validation-translated](https://huggingface.co/datasets/aiai-laboratory/vietspeech-validation-translated) (10k samples)
+- `src/` — Model (`src/model/`), data loaders (`src/data/`), trainer (`src/trainer/`), generator (`src/dd_generator.py`), and training entry point (`src/train.py`).
+- `configs/` — JSON experiment configurations (e.g., `configs/vi_en_deep_fusion.json`, `configs/vi_multitask_config.json`, `configs/vi_multitask_precomputed_config.json`).
+- `scripts/training/` — Shell wrappers for running `src/train.py` with config files.
+- `scripts/data-preprocess/` — Scripts for downloading, precomputing, and preparing datasets ([README](scripts/data-preprocess/README.md)).
+- `scripts/model-manager/` — Scripts for pushing/loading models and checkpoints on Hugging Face Hub and running validation evaluation ([README](scripts/model-manager/README.md)).
+- `scripts/qualcomm-job/` — Legacy Qualcomm AI Hub compilation/benchmarking scripts, out of scope for the current goal ([README](scripts/qualcomm-job/README.md)).
+- `test/` — Unit and smoke tests.
+- `.agents/` — Repository engineering rules and skills (see [`AGENTS.md`](AGENTS.md)).
 
 ---
 
 ## Environment Setup
 
-We recommend using [uv](https://github.com/astral-sh/uv) to manage the Python virtual environment and project dependencies.
+We use [uv](https://github.com/astral-sh/uv) to manage the Python virtual environment and dependencies (`.python-version` is `3.12`).
 
-### ⚡ Method 1: Using `uv` (Recommended)
+```bash
+# Install dependencies from pyproject.toml / uv.lock
+uv sync
 
-1. **Install `uv`**:
-   * **Linux / macOS**:
-     ```bash
-     curl -LsSf https://astral.sh/uv/install.sh | sh
-     ```
-   * **Windows**:
-     ```powershell
-     powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-     ```
+# Run repository entry points inside the managed environment
+uv run python main.py
+```
 
-2. **Sync the Environment**:
-   Navigate to the project directory and run:
-   ```bash
-   uv sync
-   ```
-   `uv` will automatically download the correct Python version (if missing), create the `.venv` directory, and install all required libraries from `pyproject.toml`.
+If you need to use standard Python `venv` instead of `uv`:
 
-3. **Run Scripts**:
-   Run commands directly prefixing with `uv run` to auto-activate the environment:
-   ```bash
-   uv run python main.py
-   ```
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+```
 
-### 📦 Method 2: Using Default Python `venv`
-
-1. **Install Prerequisites (Linux)**:
-   ```bash
-   sudo apt update
-   sudo apt install python3-venv python3-pip -y
-   ```
-
-2. **Create a Virtual Environment**:
-   ```bash
-   python3 -m venv .venv
-   ```
-
-3. **Activate the Environment**:
-   ```bash
-   source .venv/bin/activate
-   ```
-
-4. **Install Dependencies**:
-   ```bash
-   pip install --upgrade pip
-   pip install -r requirements.txt
-   ```
+> [!IMPORTANT]
+> `pyproject.toml` configures PyTorch wheels from the CUDA 12.8 index (`pytorch-cu128`) for Linux/Windows GPU environments. Set `HF_TOKEN` (and `WANDB_TOKEN` if using Weights & Biases) in `.env` when accessing private Hugging Face datasets or logging runs.
 
 ---
 
-## Running Training
+## Training & Evaluation
 
-The repository provides pre-configured shell scripts and datasets supporting two data-loading modes: **Hugging Face Dataset Streaming** (recommended to avoid disk/RAM bottlenecks) and **Local Precomputed Dataset**. Dataset streaming is independent of the streaming model architecture.
+> [!NOTE]
+> The existing commands below run the current training/evaluation entry points as implemented in the repository. Support for `en -> vi` data loading and task tokens has not yet been added to `src/data/`.
 
-### 🌊 Method 1: Hugging Face Dataset Streaming (Recommended)
+### Launch Training With a Config File
 
-Stream dataset shards directly from Hugging Face Hub during training without downloading the full dataset locally.
-
-#### Step 1: Prepare Streaming Dataset on HF Hub (One-Time Setup)
-Merge precomputed audio embeddings and target token IDs into a streaming-ready format and push to HF Hub:
 ```bash
-uv run python scripts/data-preprocess/merge_to_streaming.py \
-    --source_repo aiai-laboratory/vietspeech-train-precompute \
-    --target_repo aiai-laboratory/vietspeech-train-streaming \
-    --shards_per_commit 5
-```
-> [!TIP]
-> `--shards_per_commit 5` bundles 5 dataset shards per commit to avoid Hugging Face commit rate limit errors (128 commits/hour limit). If interrupted, the script automatically resumes from the last uploaded shard.
+# Generic launcher (defaults to configs/speech_recognition_config.json)
+bash scripts/training/speech_recognition_train.sh configs/vi_en_deep_fusion.json
 
-#### Step 2: Launch Training with a Streamed Dataset
-```bash
-# Train while streaming the dataset from Hugging Face Hub
-CUDA_VISIBLE_DEVICES=0 bash scripts/training/run_pipeline_end2end.sh --stream-dataset-from-hub
-
-# Run a quick 10-step validation while streaming the dataset from the Hub
-bash scripts/training/run_pipeline_end2end.sh --stream-dataset-from-hub --test
+# Or invoke src/train.py directly with uv
+uv run python src/train.py configs/vi_multitask_precomputed_config.json
 ```
 
-### 💾 Method 2: Local Precomputed Dataset Mode
-
-If you have sufficient disk space and RAM, you can download dataset shards to a local folder (`precomputed_data/`) before training:
+For the local precomputed dataset pipeline (downloads shards via `scripts/data-preprocess/download_precomputed_data.py` if `precomputed_data/` is missing):
 
 ```bash
-# Run full local end-to-end training (downloads dataset if missing)
+# Full local precomputed run
 CUDA_VISIBLE_DEVICES=0 bash scripts/training/run_pipeline_end2end.sh
 
-# Run local dry-run test (downloads 1 shard, 10 steps)
+# Dry-run test (downloads 1 shard, runs 10 steps)
 bash scripts/training/run_pipeline_end2end.sh --test
 ```
 
-### ⚙️ Direct Custom Config Training
-To launch training directly with a specific JSON configuration file:
+### Evaluate a Checkpoint
+
 ```bash
-bash scripts/training/speech_recognition_train.sh configs/streaming_vi_multitask.json
-``` 
+# Quick evaluation on 100 samples for English translation
+uv run python scripts/model-manager/eval_val.py --limit 100 --batch-size 16 --tasks english
+```
 
-## Qualcomm Hardware Optimization and Deployment
-
-For compilation, ONNX graph optimization/compatibility patching, packaging, and benchmark/inference job submission on **Qualcomm Snapdragon NPUs** using the Qualcomm AI Hub API, please refer to the dedicated guide:
-
-👉 **[Qualcomm AI Hub Setup & Execution Guide](scripts/qualcomm-job/README.md)**
-
-> [!IMPORTANT]
-> **Hardware Validation:**
-> Our model has been successfully validated and profiled on the **[Qualcomm AI Hub Workbench](https://workbench.aihub.qualcomm.com)**:
-> * **Target Device**: `Samsung Galaxy S25 (Family)`
-> * **Runtime**: `onnx`
+See [`scripts/model-manager/README.md`](scripts/model-manager/README.md) for all evaluation, model loading, and Hub push/pull scripts.
 
 ---
 
-## 📂 Git Guidelines
+## Current Architecture & Data Notes
 
-When pushing source code to Git, ensure the following configuration files are committed:
-* `requirements.txt`
-* `pyproject.toml`
-* `uv.lock`
-* `.python-version`
+- **Backbone**: Discrete Diffusion Language Model (`FacebookAI/xlm-roberta-base` tokenizer/backbone by default in existing configs; see `src/model/dd_model.py` and `src/model/modeling_dlm.py`).
+- **Audio Encoder (existing configs)**: `UsefulSensors/moonshine-streaming-medium` (used as an offline audio encoder in current configs despite the upstream model name).
+- **Existing Dataset (vi → en)**: [NhutP/VietSpeech](https://huggingface.co/datasets/NhutP/VietSpeech) paired with [aiai-laboratory/vietspeech-train-translated](https://huggingface.co/datasets/aiai-laboratory/vietspeech-train-translated) and validation set [aiai-laboratory/vietspeech-validation-translated](https://huggingface.co/datasets/aiai-laboratory/vietspeech-validation-translated).
+- **Existing Task Token**: `<vi_en>` is implemented for Vietnamese audio → English text; `<en_vi>` is planned for the English audio → Vietnamese text direction.
 
-> [!IMPORTANT]
-> **Never** commit the `.venv/` directory. It is already configured to be ignored in the project's `.gitignore` file.
+---
 
-## Learned remasking
+## Git Guidelines
 
-An optional audio-conditioned error detector now supports rollout-based training,
-selective token revision, and streaming draft re-evaluation. See
-[LEARNED_REMASKING.md](LEARNED_REMASKING.md) for the training stages, configuration,
-and short runs using `aiai-laboratory/vietspeech-validation-translated`.
+When pushing changes to Git, keep these environment files in sync and committed:
+
+- `requirements.txt`
+- `pyproject.toml`
+- `uv.lock`
+- `.python-version`
+
+Never commit `.venv/`, `.log/`, datasets, checkpoints, or secrets.

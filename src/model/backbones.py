@@ -264,14 +264,85 @@ class XLMRobertaAdapter(BackboneAdapter):
 class ModernBertAdapter(BackboneAdapter):
     """Backbone adapter for ModernBERT MaskedLM models."""
 
-    def __init__(self, model: nn.Module) -> None:
-        """Initialize the ModernBERT adapter and select attention backend."""
+    def __init__(self, model: nn.Module, *, use_unpadding: bool = True) -> None:
+        """Initialize the ModernBERT adapter and select attention backend.
+
+        Args:
+            model: Underlying ``ModernBertForMaskedLM`` instance.
+            use_unpadding: Whether to unpad non-padding tokens into a packed
+                sequence when using ``flash_attention_2``.
+        """
         super().__init__(model)
+        self.use_unpadding = use_unpadding
         first_param = next(model.parameters(), None)
         is_cuda = bool(first_param is not None and first_param.is_cuda)
-        self.model.config._attn_implementation = (
-            preferred_modernbert_attn_implementation(is_cuda)
+        self._set_attn_implementation(preferred_modernbert_attn_implementation(is_cuda))
+
+    def _set_attn_implementation(self, impl: str) -> None:
+        """Update ``model.config._attn_implementation`` only when it changes."""
+        if getattr(self.model.config, "_attn_implementation", None) != impl:
+            self.model.config._attn_implementation = impl
+
+    def compile_backbone(self, **compile_kwargs) -> None:
+        """Compile ``self.model.model`` in-place to preserve state_dict keys.
+
+        Args:
+            **compile_kwargs: Keyword arguments forwarded to ``nn.Module.compile``.
+        """
+        self.model.model.compile(**compile_kwargs)
+
+    @staticmethod
+    def _unpad_inputs(
+        inputs_embeds: torch.Tensor, attention_mask: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        int,
+        int,
+        int,
+    ]:
+        """Pack non-padding embeddings into a contiguous ``(1, total_nnz, H)`` tensor."""
+        batch_size, seq_len, hidden_size = inputs_embeds.shape
+        mask_bool = attention_mask.bool()
+        seqlens = mask_bool.sum(dim=-1, dtype=torch.int32)
+        cu_seqlens = torch.nn.functional.pad(
+            torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0)
         )
+        max_seqlen = int(seqlens.max().item())
+        indices = torch.nonzero(mask_bool.reshape(-1), as_tuple=False).squeeze(-1)
+        unpadded_embeds = inputs_embeds.reshape(-1, hidden_size)[indices].unsqueeze(0)
+
+        # Build per-sequence resetting position IDs so RoPE starts at 0 for each item.
+        pos_grid = (
+            torch.arange(seq_len, device=inputs_embeds.device, dtype=torch.long)
+            .unsqueeze(0)
+            .expand(batch_size, seq_len)
+        )
+        position_ids = pos_grid.reshape(-1)[indices].unsqueeze(0)
+        return (
+            unpadded_embeds,
+            position_ids,
+            cu_seqlens,
+            indices,
+            max_seqlen,
+            batch_size,
+            seq_len,
+        )
+
+    @staticmethod
+    def _repad_outputs(
+        unpadded_hidden: torch.Tensor,
+        indices: torch.Tensor,
+        batch_size: int,
+        seq_len: int,
+    ) -> torch.Tensor:
+        """Scatter packed ``(1, total_nnz, H)`` hidden states back to ``(B, S, H)``."""
+        hidden_size = unpadded_hidden.size(-1)
+        output = unpadded_hidden.new_zeros((batch_size * seq_len, hidden_size))
+        output[indices] = unpadded_hidden.squeeze(0)
+        return output.view(batch_size, seq_len, hidden_size)
 
     @property
     def tied_weights_keys(self) -> dict[str, str]:
@@ -295,14 +366,49 @@ class ModernBertAdapter(BackboneAdapter):
         ``ModernBertModel`` runs ``self.embeddings(inputs_embeds=inputs_embeds)``,
         applying ``ModernBertEmbeddings.norm`` and ``ModernBertEmbeddings.drop``
         before passing through the RoPE attention layers (SDPA or FlashAttention-2).
+        When ``flash_attention_2`` is active and ``use_unpadding`` is enabled,
+        2D-masked inputs are packed once across all encoder layers and repadded on
+        exit so MLP and attention layers skip padding tokens.
         """
         if kwargs.get("encoder_hidden_states") is not None:
             raise ValueError(
                 "ModernBertAdapter does not support cross-attention; use prefix fusion."
             )
-        self.model.config._attn_implementation = (
-            preferred_modernbert_attn_implementation(inputs_embeds.is_cuda)
-        )
+        attn_impl = preferred_modernbert_attn_implementation(inputs_embeds.is_cuda)
+        self._set_attn_implementation(attn_impl)
+
+        if (
+            self.use_unpadding
+            and attn_impl == "flash_attention_2"
+            and attention_mask is not None
+            and attention_mask.ndim == 2
+            and not torch.all(attention_mask.bool())
+        ):
+            (
+                unpadded_embeds,
+                position_ids,
+                cu_seqlens,
+                indices,
+                max_seqlen,
+                batch_size,
+                seq_len,
+            ) = self._unpad_inputs(inputs_embeds, attention_mask)
+            if unpadded_embeds.size(1) == 0:
+                return inputs_embeds.new_zeros(inputs_embeds.shape)
+            outputs = self.model.model(
+                input_ids=None,
+                inputs_embeds=unpadded_embeds,
+                attention_mask=None,
+                position_ids=position_ids,
+                cu_seq_lens_q=cu_seqlens,
+                cu_seq_lens_k=cu_seqlens,
+                max_length_q=max_seqlen,
+                max_length_k=max_seqlen,
+            )
+            return self._repad_outputs(
+                outputs.last_hidden_state, indices, batch_size, seq_len
+            )
+
         outputs = self.model.model(
             input_ids=None,
             inputs_embeds=inputs_embeds,

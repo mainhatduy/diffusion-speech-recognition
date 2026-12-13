@@ -145,6 +145,7 @@ def main():
     model, tokenizer = load_model_tokenizer(model_args, do_train=True)
 
     # load datasets
+    data_args.length_group_batch_size = train_args.per_device_train_batch_size
     (train_set, valid_set, _test_set), collator = load_data(
         data_args, model_args, tokenizer
     )

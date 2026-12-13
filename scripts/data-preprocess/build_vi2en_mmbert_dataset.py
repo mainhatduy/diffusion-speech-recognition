@@ -19,8 +19,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
+import random
 import sys
 import tempfile
 import time
@@ -33,7 +35,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import load_dataset
 from dotenv import load_dotenv
-from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download, list_repo_files
+from huggingface_hub import (
+    CommitOperationAdd,
+    HfApi,
+    HfFileSystem,
+    hf_hub_download,
+    list_repo_files,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = PROJECT_ROOT / "src"
@@ -547,14 +555,15 @@ def build_dataset(
 
             if not dry_run and commit_ops:
                 t_up = time.monotonic()
-                api.create_commit(
-                    repo_id=target_repo,
-                    repo_type="dataset",
-                    operations=commit_ops,
-                    commit_message=(
-                        f"Add vi2en-mmbert shards: {batch_shards[0]}..{batch_shards[-1]}"
+                _retry_hf_op(
+                    lambda ops=commit_ops, bs=batch_shards: api.create_commit(
+                        repo_id=target_repo,
+                        repo_type="dataset",
+                        operations=ops,
+                        commit_message=(f"Add vi2en-mmbert shards: {bs[0]}..{bs[-1]}"),
+                        token=token,
                     ),
-                    token=token,
+                    desc=f"commit {batch_shards[0]}..{batch_shards[-1]}",
                 )
                 up_elapsed = time.monotonic() - t_up
                 print(f"Committed {len(commit_ops)} file(s) in {up_elapsed:.1f}s.")
@@ -602,13 +611,142 @@ def build_dataset(
         ) as meta_tmp:
             json.dump(summary, meta_tmp, indent=2)
             meta_tmp.flush()
-            api.upload_file(
-                path_or_fileobj=meta_tmp.name,
-                path_in_repo="metadata.json",
-                repo_id=target_repo,
-                repo_type="dataset",
-                commit_message="Update dataset metadata and statistics",
-                token=token,
+            _retry_hf_op(
+                lambda path=meta_tmp.name: api.upload_file(
+                    path_or_fileobj=path,
+                    path_in_repo="metadata.json",
+                    repo_id=target_repo,
+                    repo_type="dataset",
+                    commit_message="Update dataset metadata and statistics",
+                    token=token,
+                ),
+                desc="upload metadata.json",
+            )
+
+    return summary
+
+
+def _retry_hf_op(fn, *, desc: str, max_attempts: int = 6, base_delay: float = 2.0):
+    """Retry transient HF Hub commit/upload conflicts with exponential backoff."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            msg = str(exc)
+            retryable = any(
+                code in msg
+                for code in ("412", "429", "500", "502", "503", "504", "Timeout")
+            )
+            if not retryable or attempt == max_attempts:
+                raise
+            delay = base_delay * (2 ** (attempt - 1)) + random.uniform(0.5, 2.5)
+            print(
+                f"  [HF Retry {attempt}/{max_attempts}] {desc} failed ({exc}); "
+                f"sleeping {delay:.1f}s..."
+            )
+            time.sleep(delay)
+
+
+def verify_dataset_stats(
+    target_repo: str = "aiai-laboratory/vietspeech-vi2en-mmbert",
+    tokenizer_repo: str = "aiai-laboratory/mmBERT-small-vien",
+    hf_token: str | None = None,
+    max_workers: int = 8,
+    upload_metadata: bool = False,
+) -> dict[str, Any]:
+    """Verify full-corpus shard counts and token/syllable stats via column-only reads.
+
+    Reads only ``en_token_count`` and ``vi_syllable_count`` from remote Parquet
+    shards using ``HfFileSystem`` range requests so full ``embedding_bytes``
+    payloads are never downloaded.
+
+    Args:
+        target_repo: Destination HF dataset repo ID.
+        tokenizer_repo: Tokenizer HF repo ID recorded in metadata.
+        hf_token: Optional Hugging Face token; defaults to ``HF_TOKEN`` env var.
+        max_workers: Thread pool size for parallel Parquet column reads.
+        upload_metadata: Whether to upload aggregated ``metadata.json`` to HF Hub.
+
+    Returns:
+        Aggregated dataset verification summary dictionary.
+    """
+    load_dotenv()
+    token = hf_token or os.getenv("HF_TOKEN")
+    if not token:
+        raise RuntimeError("HF_TOKEN not found in environment or .env file.")
+
+    repo_files = sorted(
+        list_repo_files(repo_id=target_repo, repo_type="dataset", token=token)
+    )
+    train_shards = [
+        f for f in repo_files if f.startswith("data/train/") and f.endswith(".parquet")
+    ]
+    val_shards = [
+        f
+        for f in repo_files
+        if f.startswith("data/validation/") and f.endswith(".parquet")
+    ]
+
+    fs = HfFileSystem(token=token)
+
+    def _read_counts(rel_path: str) -> tuple[list[int], list[int]]:
+        remote_path = f"datasets/{target_repo}/{rel_path}"
+        with fs.open(remote_path, "rb") as f:
+            table = pq.ParquetFile(f).read(
+                columns=["en_token_count", "vi_syllable_count"]
+            )
+        return (
+            table["en_token_count"].to_pylist(),
+            table["vi_syllable_count"].to_pylist(),
+        )
+
+    def _collect_split(shard_paths: list[str]) -> tuple[list[int], list[int]]:
+        en_all: list[int] = []
+        vi_all: list[int] = []
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, max_workers)
+        ) as pool:
+            for en_col, vi_col in pool.map(_read_counts, shard_paths):
+                en_all.extend(int(x) for x in en_col)
+                vi_all.extend(int(x) for x in vi_col)
+        return en_all, vi_all
+
+    train_en, train_vi = _collect_split(train_shards)
+    val_en, val_vi = _collect_split(val_shards)
+
+    summary = {
+        "target_repo": target_repo,
+        "audio_encoder_name": "UsefulSensors/moonshine-streaming-medium",
+        "audio_hidden_size": 768,
+        "save_dtype": "float16",
+        "tokenizer_repo": tokenizer_repo,
+        "train_shard_count": len(train_shards),
+        "validation_shard_count": len(val_shards),
+        "train_samples": len(train_en),
+        "validation_samples": len(val_en),
+        "total_samples": len(train_en) + len(val_en),
+        "train_stats": compute_corpus_stats(train_en, train_vi),
+        "validation_stats": compute_corpus_stats(val_en, val_vi),
+        "combined_stats": compute_corpus_stats(train_en + val_en, train_vi + val_vi),
+    }
+
+    if upload_metadata:
+        api = HfApi(token=token)
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".json", encoding="utf-8"
+        ) as meta_tmp:
+            json.dump(summary, meta_tmp, indent=2)
+            meta_tmp.flush()
+            _retry_hf_op(
+                lambda path=meta_tmp.name: api.upload_file(
+                    path_or_fileobj=path,
+                    path_in_repo="metadata.json",
+                    repo_id=target_repo,
+                    repo_type="dataset",
+                    commit_message="Update full-corpus dataset metadata and statistics",
+                    token=token,
+                ),
+                desc="upload verified metadata.json",
             )
 
     return summary

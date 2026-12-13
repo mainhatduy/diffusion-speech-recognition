@@ -676,12 +676,13 @@ class DiscreteDiffusionTrainer(Trainer):
             Tuple of (loss, predictions, labels) tensors.
         """
         inputs = self._prepare_inputs(inputs)
-        if not self.eval_compute_loss:
-            loss = torch.tensor([0.0]).to(inputs["target"].device)
-        else:
-            loss = self.compute_loss(model, inputs)
+        with self.compute_loss_context_manager():
+            if not self.eval_compute_loss:
+                loss = torch.tensor([0.0]).to(inputs["target"].device)
+            else:
+                loss = self.compute_loss(model, inputs)
 
-        hyps, history = self.generator.generate(model, inputs)
+            hyps, history = self.generator.generate(model, inputs)
         refs = inputs["target"]
 
         if is_master() and (

@@ -176,6 +176,7 @@ wandb/
 **/.*/
 
 precomputed_data/*
+artifacts/
 
 # Allow committing agent rules and skills
 !/.agents/

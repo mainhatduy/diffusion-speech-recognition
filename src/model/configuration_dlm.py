@@ -33,6 +33,13 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         use_train_buffer=False,
         train_buffer_ratio=0.25,
         train_buffer_min=4,
+        length_mode="legacy",
+        max_syllables=128,
+        max_target_len=128,
+        syllable_length_nhead=4,
+        syllable_length_dropout=0.1,
+        infer_buffer_ratio=0.1,
+        infer_buffer_min=2,
         # === Streaming-specific fields ===
         num_ergodic_layers=6,
         ergodic_window_left=64,
@@ -86,6 +93,13 @@ class DiscreteDiffusionConfig(PretrainedConfig):
             use_train_buffer: Whether to use random MASK buffer slots after EOS.
             train_buffer_ratio: Maximum buffer length ratio relative to target length.
             train_buffer_min: Minimum upper bound on buffer slots when enabled.
+            length_mode: Length prediction mode ('legacy' or 'syllable').
+            max_syllables: Maximum Vietnamese syllable count class for syllable mode.
+            max_target_len: Maximum English target token count class for syllable mode.
+            syllable_length_nhead: Number of attention heads in SyllableLengthPredictor.
+            syllable_length_dropout: Dropout probability in SyllableLengthPredictor.
+            infer_buffer_ratio: Multiplicative inference canvas buffer ratio.
+            infer_buffer_min: Additive minimum inference canvas buffer slots.
             num_ergodic_layers: Number of ergodic layers in streaming backbone.
             ergodic_window_left: Left context window for ergodic attention.
             ergodic_window_right: Right context window for ergodic attention.
@@ -140,6 +154,13 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         self.use_train_buffer = use_train_buffer
         self.train_buffer_ratio = train_buffer_ratio
         self.train_buffer_min = train_buffer_min
+        self.length_mode = length_mode
+        self.max_syllables = max_syllables
+        self.max_target_len = max_target_len
+        self.syllable_length_nhead = syllable_length_nhead
+        self.syllable_length_dropout = syllable_length_dropout
+        self.infer_buffer_ratio = infer_buffer_ratio
+        self.infer_buffer_min = infer_buffer_min
 
         # Streaming fields
         self.num_ergodic_layers = num_ergodic_layers

@@ -12,6 +12,12 @@ from transformers import Wav2Vec2Model
 
 from .backbones import create_backbone_adapter
 from .remasking import LearnedRemaskingMixin
+from .syllable_length_predictor import (
+    SyllableLengthPredictor,
+    apply_length_training_mode,
+    build_syllable_decode_samples,
+    project_audio_for_length,
+)
 
 decoder_out_t = namedtuple(
     "decoder_out_t",
@@ -144,6 +150,26 @@ class DiscreteDiffusionModelArguments:
     resampler_nhead: int = field(
         default=8, metadata={"help": "Number of attention heads in Q-Former"}
     )
+    length_mode: str = field(
+        default="legacy",
+        metadata={"help": "Length prediction mode: 'legacy' or 'syllable'."},
+    )
+    max_syllables: int = field(
+        default=128,
+        metadata={"help": "Maximum Vietnamese syllable count class."},
+    )
+    max_target_len: int = field(
+        default=128,
+        metadata={"help": "Maximum English token count class."},
+    )
+    syllable_length_nhead: int = field(
+        default=4,
+        metadata={"help": "Number of attention heads in SyllableLengthPredictor."},
+    )
+    syllable_length_dropout: float = field(
+        default=0.1,
+        metadata={"help": "Dropout probability in SyllableLengthPredictor."},
+    )
 
     def __post_init__(self):
         """Handle backward compatibility warnings and attribute setting."""
@@ -167,6 +193,7 @@ class DiscreteDiffusionBase(LearnedRemaskingMixin, nn.Module):
         """
         super().__init__()
         self.args = args
+        self._length_training_stage = False
 
         self.tokenizer = tokenizer
         self.mask_id = tokenizer.mask_token_id
@@ -178,6 +205,35 @@ class DiscreteDiffusionBase(LearnedRemaskingMixin, nn.Module):
         self.pad_id = tokenizer.pad_token_id
         assert self.pad_id is not None, "pad token not found in tokenizer"
         self.line_splitter_id = tokenizer.encode("\n", add_special_tokens=True)[-1]
+
+    def train(self, mode: bool = True):
+        """Keep frozen generator modules in eval mode during the length training stage."""
+        super().train(mode)
+        if getattr(self, "_length_training_stage", False):
+            for name, module in self.named_children():
+                if name != "syllable_length_predictor":
+                    module.eval()
+        return self
+
+    def configure_length_training(self, length_training_stage: bool = False) -> None:
+        """Freeze generator parameters when training only ``syllable_length_predictor``."""
+        apply_length_training_mode(self, length_training_stage)
+
+    def encode_audio_for_length(
+        self,
+        audio_features=None,
+        audio_attention_mask=None,
+        precomputed_audio_embeds=None,
+        precomputed_audio_mask=None,
+    ):
+        """Project audio inputs into generator hidden space for length prediction."""
+        return project_audio_for_length(
+            self,
+            audio_features=audio_features,
+            audio_attention_mask=audio_attention_mask,
+            precomputed_audio_embeds=precomputed_audio_embeds,
+            precomputed_audio_mask=precomputed_audio_mask,
+        )
 
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing on the underlying backbone model."""
@@ -274,6 +330,12 @@ class DiscreteDiffusionBase(LearnedRemaskingMixin, nn.Module):
         oracle_length=False,
         length_beam=1,
         mbr=1,
+        audio_features=None,
+        audio_attention_mask=None,
+        precomputed_audio_embeds=None,
+        precomputed_audio_mask=None,
+        infer_buffer_ratio=None,
+        infer_buffer_min=None,
     ):
         """Initialize decode state canvas for diffusion generation.
 
@@ -284,15 +346,39 @@ class DiscreteDiffusionBase(LearnedRemaskingMixin, nn.Module):
             oracle_length: Whether to use ground truth sequence length.
             length_beam: Beam size for sequence length search.
             mbr: Minimum Bayes Risk sample count.
+            audio_features: Optional raw audio features for syllable length predictor.
+            audio_attention_mask: Optional raw audio attention mask.
+            precomputed_audio_embeds: Optional precomputed audio embeddings.
+            precomputed_audio_mask: Optional precomputed audio frame mask.
+            infer_buffer_ratio: Optional override for multiplicative buffer ratio.
+            infer_buffer_min: Optional override for additive minimum buffer slots.
 
         Returns:
-            decoder_out_t namedtuple containing initial canvas state.
+            Tuple of ``(partial_masks, decoder_out_t)`` containing initial canvas state.
         """
         # if tokens is None, set the length of prediction as maximum length
         # if tokens is not None, set the length of prediction as oracle length temporarily.
         # TODO: Handle length predition
         if tokens is None:
             raise NotImplementedError
+        if (
+            not oracle_length
+            and getattr(self.args, "length_mode", "legacy") == "syllable"
+        ):
+            return build_syllable_decode_samples(
+                self,
+                tokens=tokens,
+                prefix_masks=prefix_masks,
+                decoder_out_cls=decoder_out_t,
+                length_beam=length_beam,
+                mbr=mbr,
+                audio_features=audio_features,
+                audio_attention_mask=audio_attention_mask,
+                precomputed_audio_embeds=precomputed_audio_embeds,
+                precomputed_audio_mask=precomputed_audio_mask,
+                infer_buffer_ratio=infer_buffer_ratio,
+                infer_buffer_min=infer_buffer_min,
+            )
         elif self._is_train_buffer_enabled():
             if not oracle_length:
                 inputs_tokens = tokens.masked_fill(~prefix_masks, self.pad_id)
@@ -667,6 +753,17 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
             del self.model
             self.model = None
             self.backbone_adapter = None
+
+        if getattr(args, "length_mode", "legacy") == "syllable":
+            self.syllable_length_predictor = SyllableLengthPredictor(
+                hidden_size=self.config.hidden_size,
+                max_syllables=getattr(args, "max_syllables", 128),
+                max_target_len=getattr(args, "max_target_len", 128),
+                nhead=getattr(args, "syllable_length_nhead", 4),
+                dropout=getattr(args, "syllable_length_dropout", 0.1),
+            )
+        else:
+            self.syllable_length_predictor = None
 
         self.init_remasker()
 

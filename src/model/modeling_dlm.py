@@ -16,10 +16,22 @@ try:
     from .backbones import create_backbone_adapter
     from .configuration_dlm import DiscreteDiffusionConfig
     from .remasking import LearnedRemaskingMixin
+    from .syllable_length_predictor import (
+        SyllableLengthPredictor,
+        apply_length_training_mode,
+        build_syllable_decode_samples,
+        project_audio_for_length,
+    )
 except ImportError:
     from backbones import create_backbone_adapter
     from configuration_dlm import DiscreteDiffusionConfig
     from remasking import LearnedRemaskingMixin
+    from syllable_length_predictor import (
+        SyllableLengthPredictor,
+        apply_length_training_mode,
+        build_syllable_decode_samples,
+        project_audio_for_length,
+    )
 
 import math
 from collections import namedtuple
@@ -73,6 +85,7 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         "fake_layer",
         "length_trm",
         "length_predictor",
+        "syllable_length_predictor",
         "model.lm_head.decoder.weight",
         "model.lm_head.decoder.bias",
         "model.decoder.weight",
@@ -88,6 +101,7 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         super().__init__(config)
         self.config = config
         self.args = config  # Alias for compatibility with existing code
+        self._length_training_stage = False
 
         # Initialize backbone
         if config.backbone_config:
@@ -239,7 +253,47 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 )
             self.backbone_adapter.enable_deep_cross_attn(self.model.config)
 
+        if getattr(config, "length_mode", "legacy") == "syllable":
+            self.syllable_length_predictor = SyllableLengthPredictor(
+                hidden_size=self.config.hidden_size,
+                max_syllables=getattr(config, "max_syllables", 128),
+                max_target_len=getattr(config, "max_target_len", 128),
+                nhead=getattr(config, "syllable_length_nhead", 4),
+                dropout=getattr(config, "syllable_length_dropout", 0.1),
+            )
+        else:
+            self.syllable_length_predictor = None
+
         self.init_remasker()
+
+    def train(self, mode: bool = True):
+        """Keep frozen generator modules in eval mode during the length training stage."""
+        super().train(mode)
+        if getattr(self, "_length_training_stage", False):
+            for name, module in self.named_children():
+                if name != "syllable_length_predictor":
+                    module.eval()
+        return self
+
+    def configure_length_training(self, length_training_stage: bool = False) -> None:
+        """Freeze generator parameters when training only ``syllable_length_predictor``."""
+        apply_length_training_mode(self, length_training_stage)
+
+    def encode_audio_for_length(
+        self,
+        audio_features=None,
+        audio_attention_mask=None,
+        precomputed_audio_embeds=None,
+        precomputed_audio_mask=None,
+    ):
+        """Project audio inputs into generator hidden space for length prediction."""
+        return project_audio_for_length(
+            self,
+            audio_features=audio_features,
+            audio_attention_mask=audio_attention_mask,
+            precomputed_audio_embeds=precomputed_audio_embeds,
+            precomputed_audio_mask=precomputed_audio_mask,
+        )
 
     def add_fake_layer(self):
         """Add a fake parameter layer to ensure proper gradient flow in certain setups."""
@@ -325,6 +379,12 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         oracle_length=False,
         length_beam=1,
         mbr=1,
+        audio_features=None,
+        audio_attention_mask=None,
+        precomputed_audio_embeds=None,
+        precomputed_audio_mask=None,
+        infer_buffer_ratio=None,
+        infer_buffer_min=None,
     ):
         """Initialize decode samples and canvas for diffusion generation.
 
@@ -335,13 +395,37 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             oracle_length: Whether to use ground-truth sequence length.
             length_beam: Number of length candidates to beam search over.
             mbr: Minimum Bayes Risk sample size.
+            audio_features: Optional raw audio features for syllable length predictor.
+            audio_attention_mask: Optional raw audio attention mask.
+            precomputed_audio_embeds: Optional precomputed audio embeddings.
+            precomputed_audio_mask: Optional precomputed audio frame mask.
+            infer_buffer_ratio: Optional override for multiplicative buffer ratio.
+            infer_buffer_min: Optional override for additive minimum buffer slots.
 
         Returns:
-            Namedtuple decoder_out_t representing initial decode state.
+            Tuple of ``(partial_masks, decoder_out_t)`` representing initial decode state.
         """
         # ... copy from DiscreteDiffusionBase ...
         if tokens is None:
             raise NotImplementedError
+        if (
+            not oracle_length
+            and getattr(self.config, "length_mode", "legacy") == "syllable"
+        ):
+            return build_syllable_decode_samples(
+                self,
+                tokens=tokens,
+                prefix_masks=prefix_masks,
+                decoder_out_cls=decoder_out_t,
+                length_beam=length_beam,
+                mbr=mbr,
+                audio_features=audio_features,
+                audio_attention_mask=audio_attention_mask,
+                precomputed_audio_embeds=precomputed_audio_embeds,
+                precomputed_audio_mask=precomputed_audio_mask,
+                infer_buffer_ratio=infer_buffer_ratio,
+                infer_buffer_min=infer_buffer_min,
+            )
         elif self._is_train_buffer_enabled():
             if not oracle_length:
                 inputs_tokens = tokens.masked_fill(~prefix_masks, self.pad_id)
@@ -1012,119 +1096,184 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         """
         # Prepare inputs
         src_tokens = input_ids
+        audio_features = kwargs.get("audio_features")
+        audio_attention_mask = kwargs.get("audio_attention_mask")
+        precomputed_audio_embeds = kwargs.get("precomputed_audio_embeds")
+        precomputed_audio_mask = kwargs.get("precomputed_audio_mask")
+        length_beam = int(kwargs.get("length_beam", 1))
+        mbr = int(kwargs.get("mbr", 1))
 
-        if attention_mask is None:
-            partial_masks = torch.ones_like(src_tokens).bool()
-        else:
-            partial_masks = attention_mask.bool()
-
-        # Initialize canvas with fixed length (LLaDA approach)
-        # Instead of predicting length, use max_length as hyperparameter
-        batch_size = src_tokens.size(0)
-        src_length = src_tokens.ne(self.pad_id).sum(dim=-1)
-
-        # Create fully masked response of fixed length
-        output_tokens = []
-        new_partial_masks = []
-
-        use_buffer = self._is_train_buffer_enabled()
-        buffer_len = (
-            kwargs.get("buffer_length", self._compute_buffer_length(max_length))
-            if use_buffer
-            else 0
+        use_syllable_length = (
+            getattr(self.config, "length_mode", "legacy") == "syllable"
+            and getattr(self, "syllable_length_predictor", None) is not None
+            and not kwargs.get("oracle_length", False)
+            and (audio_features is not None or precomputed_audio_embeds is not None)
         )
 
-        for i in range(batch_size):
-            # Format: <source_without_eos> <mask>...<mask> [<eos> when buffer disabled]
-            # Remove EOS from source if it exists
-            src_len = src_length[i].item()
-            src_seq = src_tokens[i, :src_len]
+        if use_syllable_length:
+            prefix_masks = (
+                attention_mask.bool()
+                if attention_mask is not None
+                else src_tokens.ne(self.pad_id)
+            ).clone()
+            for i in range(src_tokens.size(0)):
+                valid_pos = prefix_masks[i].nonzero(as_tuple=True)[0]
+                if len(valid_pos) > 0 and src_tokens[i, valid_pos[-1]] == self.eos_id:
+                    prefix_masks[i, valid_pos[-1]] = False
 
-            # Remove trailing EOS from source
-            if src_seq[-1] == self.eos_id:
-                src_seq = src_seq[:-1]
-                src_len -= 1
+            partial_masks, prev_decoder_out = self.initialize_decode_samples(
+                src_tokens,
+                prefix_masks,
+                prefix_masks,
+                oracle_length=False,
+                length_beam=length_beam,
+                mbr=mbr,
+                audio_features=audio_features,
+                audio_attention_mask=audio_attention_mask,
+                precomputed_audio_embeds=precomputed_audio_embeds,
+                precomputed_audio_mask=precomputed_audio_mask,
+                infer_buffer_ratio=kwargs.get("infer_buffer_ratio"),
+                infer_buffer_min=kwargs.get("infer_buffer_min"),
+            )
+            prev_decoder_out = prev_decoder_out._replace(max_step=max_iterations)
 
-            if use_buffer:
-                canvas_len = max_length + buffer_len
-                seq = torch.cat(
-                    [
-                        src_seq,
-                        torch.full(
-                            (canvas_len,),
-                            self.mask_id,
-                            dtype=src_tokens.dtype,
-                            device=src_tokens.device,
-                        ),
-                    ]
-                )
-                mask = torch.cat(
-                    [
-                        torch.ones(src_len, dtype=torch.bool, device=src_tokens.device),
-                        torch.zeros(
-                            canvas_len, dtype=torch.bool, device=src_tokens.device
-                        ),
-                    ]
-                )
+            repeat_factor = max(1, length_beam) * max(1, mbr)
+            if repeat_factor > 1:
+                if audio_features is not None:
+                    audio_features = audio_features.repeat_interleave(
+                        repeat_factor, dim=0
+                    )
+                if audio_attention_mask is not None:
+                    audio_attention_mask = audio_attention_mask.repeat_interleave(
+                        repeat_factor, dim=0
+                    )
+                if precomputed_audio_embeds is not None:
+                    precomputed_audio_embeds = (
+                        precomputed_audio_embeds.repeat_interleave(repeat_factor, dim=0)
+                    )
+                if precomputed_audio_mask is not None:
+                    precomputed_audio_mask = precomputed_audio_mask.repeat_interleave(
+                        repeat_factor, dim=0
+                    )
+        else:
+            if attention_mask is None:
+                partial_masks = torch.ones_like(src_tokens).bool()
             else:
-                seq = torch.cat(
-                    [
-                        src_seq,
-                        torch.full(
-                            (max_length,),
-                            self.mask_id,
-                            dtype=src_tokens.dtype,
-                            device=src_tokens.device,
-                        ),
-                        torch.tensor(
-                            [self.eos_id],
-                            dtype=src_tokens.dtype,
-                            device=src_tokens.device,
-                        ),
-                    ]
-                )
-                mask = torch.cat(
-                    [
-                        torch.ones(src_len, dtype=torch.bool, device=src_tokens.device),
-                        torch.zeros(
-                            max_length + 1, dtype=torch.bool, device=src_tokens.device
-                        ),  # +1 for eos
-                    ]
-                )
-            output_tokens.append(seq)
-            new_partial_masks.append(mask)
+                partial_masks = attention_mask.bool()
 
-        output_tokens = pad_sequence(
-            output_tokens, batch_first=True, padding_value=self.pad_id
-        )
-        partial_masks = pad_sequence(
-            new_partial_masks, batch_first=True, padding_value=(not use_buffer)
-        )
+            # Initialize canvas with fixed length (LLaDA approach)
+            # Instead of predicting length, use max_length as hyperparameter
+            batch_size = src_tokens.size(0)
+            src_length = src_tokens.ne(self.pad_id).sum(dim=-1)
 
-        # Create masks for decoding
-        output_mask = output_tokens.eq(self.mask_id)
-        if use_buffer:
-            non_fixed_sym_masks = output_mask.clone()
-        else:
-            non_fixed_sym_masks = (
-                output_tokens.ne(self.pad_id)
-                & output_tokens.ne(self.bos_id)
-                & output_tokens.ne(self.eos_id)
-                & ~partial_masks  # Not source tokens
+            # Create fully masked response of fixed length
+            output_tokens = []
+            new_partial_masks = []
+
+            use_buffer = self._is_train_buffer_enabled()
+            buffer_len = (
+                kwargs.get("buffer_length", self._compute_buffer_length(max_length))
+                if use_buffer
+                else 0
             )
 
-        output_scores = torch.zeros_like(output_tokens, dtype=torch.float)
+            for i in range(batch_size):
+                # Format: <source_without_eos> <mask>...<mask> [<eos> when buffer disabled]
+                # Remove EOS from source if it exists
+                src_len = src_length[i].item()
+                src_seq = src_tokens[i, :src_len]
 
-        prev_decoder_out = decoder_out_t(
-            output_tokens=output_tokens,
-            output_scores=output_scores,
-            output_masks=output_mask,
-            non_fixed_sym_masks=non_fixed_sym_masks,
-            attn=None,
-            step=0,
-            max_step=max_iterations,
-            history=None,
-        )
+                # Remove trailing EOS from source
+                if src_seq[-1] == self.eos_id:
+                    src_seq = src_seq[:-1]
+                    src_len -= 1
+
+                if use_buffer:
+                    canvas_len = max_length + buffer_len
+                    seq = torch.cat(
+                        [
+                            src_seq,
+                            torch.full(
+                                (canvas_len,),
+                                self.mask_id,
+                                dtype=src_tokens.dtype,
+                                device=src_tokens.device,
+                            ),
+                        ]
+                    )
+                    mask = torch.cat(
+                        [
+                            torch.ones(
+                                src_len, dtype=torch.bool, device=src_tokens.device
+                            ),
+                            torch.zeros(
+                                canvas_len, dtype=torch.bool, device=src_tokens.device
+                            ),
+                        ]
+                    )
+                else:
+                    seq = torch.cat(
+                        [
+                            src_seq,
+                            torch.full(
+                                (max_length,),
+                                self.mask_id,
+                                dtype=src_tokens.dtype,
+                                device=src_tokens.device,
+                            ),
+                            torch.tensor(
+                                [self.eos_id],
+                                dtype=src_tokens.dtype,
+                                device=src_tokens.device,
+                            ),
+                        ]
+                    )
+                    mask = torch.cat(
+                        [
+                            torch.ones(
+                                src_len, dtype=torch.bool, device=src_tokens.device
+                            ),
+                            torch.zeros(
+                                max_length + 1,
+                                dtype=torch.bool,
+                                device=src_tokens.device,
+                            ),  # +1 for eos
+                        ]
+                    )
+                output_tokens.append(seq)
+                new_partial_masks.append(mask)
+
+            output_tokens = pad_sequence(
+                output_tokens, batch_first=True, padding_value=self.pad_id
+            )
+            partial_masks = pad_sequence(
+                new_partial_masks, batch_first=True, padding_value=(not use_buffer)
+            )
+
+            # Create masks for decoding
+            output_mask = output_tokens.eq(self.mask_id)
+            if use_buffer:
+                non_fixed_sym_masks = output_mask.clone()
+            else:
+                non_fixed_sym_masks = (
+                    output_tokens.ne(self.pad_id)
+                    & output_tokens.ne(self.bos_id)
+                    & output_tokens.ne(self.eos_id)
+                    & ~partial_masks  # Not source tokens
+                )
+
+            output_scores = torch.zeros_like(output_tokens, dtype=torch.float)
+
+            prev_decoder_out = decoder_out_t(
+                output_tokens=output_tokens,
+                output_scores=output_scores,
+                output_masks=output_mask,
+                non_fixed_sym_masks=non_fixed_sym_masks,
+                attn=None,
+                step=0,
+                max_step=max_iterations,
+                history=None,
+            )
 
         if return_history:
             prev_decoder_out = prev_decoder_out._replace(history=[])
@@ -1135,10 +1284,10 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 partial_masks,
                 temperature=temperature,
                 strategy=strategy,
-                audio_features=kwargs.get("audio_features"),
-                audio_attention_mask=kwargs.get("audio_attention_mask"),
-                precomputed_audio_embeds=kwargs.get("precomputed_audio_embeds"),
-                precomputed_audio_mask=kwargs.get("precomputed_audio_mask"),
+                audio_features=audio_features,
+                audio_attention_mask=audio_attention_mask,
+                precomputed_audio_embeds=precomputed_audio_embeds,
+                precomputed_audio_mask=precomputed_audio_mask,
             )
             if (
                 self.remask_head is not None
@@ -1174,7 +1323,7 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 score = None
             else:
                 scores = scores[cutoff]
-                score = scores.mean().item() if len(scores) > 0 else 0.0
+                score = scores.mean().item() if len(scores) > 0 else float("-inf")
             ret_dict = {
                 "tokens": tokens,
                 "positional_scores": scores,

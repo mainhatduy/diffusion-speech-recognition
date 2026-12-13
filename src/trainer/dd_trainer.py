@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -25,6 +26,7 @@ from transformers.utils import logging
 
 from data.sampler import TokenSizeDistributedLengthGroupSampler
 from dd_generator import DiscreteDiffusionGenerator
+from model.syllable_length_predictor import compute_canvas_length
 from utils import is_master
 
 
@@ -68,6 +70,12 @@ class DiscreteDiffusionTrainingArguments(DiscreteDiffusionArguments):
         },
     )
     train_length: bool = field(default=False)
+    length_training_stage: bool = field(
+        default=False,
+        metadata={
+            "help": "Freeze generator weights and train only SyllableLengthPredictor."
+        },
+    )
     wandb_project: str = field(
         default="mlm-to-dlm", metadata={"help": "wandb project name"}
     )
@@ -1351,6 +1359,216 @@ class DiscreteDiffusionLengthTrainer(DiscreteDiffusionTrainer):
         logits = raw_model.forward_length(input_tokens)
         loss = F.cross_entropy(logits, target)
         return (loss, logits) if return_outputs else loss
+
+
+def compute_length_metrics(
+    eval_preds: EvalPrediction | tuple[np.ndarray, np.ndarray],
+) -> dict[str, float]:
+    """Compute syllable and English length prediction metrics for the length stage.
+
+    Args:
+        eval_preds: ``EvalPrediction`` or tuple ``(predictions, label_ids)`` where
+            ``predictions`` has shape ``[N, 3]`` (``pred_syl, pred_en, canvas_len``)
+            and ``label_ids`` has shape ``[N, 2]`` (``true_syl, true_en``).
+
+    Returns:
+        Dictionary containing ``syl_mae``, ``syl_exact_acc``, ``syl_acc_pm1``,
+        ``syl_acc_pm2``, ``en_mae``, ``coverage_rate``, and ``mean_wasted_slots``.
+    """
+    if isinstance(eval_preds, tuple):
+        preds, labels = eval_preds
+    else:
+        preds, labels = eval_preds.predictions, eval_preds.label_ids
+
+    preds = np.asarray(preds, dtype=np.float64).reshape(-1, 3)
+    labels = np.asarray(labels, dtype=np.float64).reshape(-1, 2)
+    if len(preds) == 0:
+        return {
+            "syl_mae": 0.0,
+            "syl_exact_acc": 0.0,
+            "syl_acc_pm1": 0.0,
+            "syl_acc_pm2": 0.0,
+            "en_mae": 0.0,
+            "coverage_rate": 0.0,
+            "mean_wasted_slots": 0.0,
+        }
+
+    pred_syl = preds[:, 0]
+    pred_en = preds[:, 1]
+    canvas_len = preds[:, 2]
+    true_syl = labels[:, 0]
+    true_en = labels[:, 1]
+
+    syl_err = np.abs(pred_syl - true_syl)
+    en_err = np.abs(pred_en - true_en)
+    required_len = true_en + 1.0  # +1 for EOS
+
+    return {
+        "syl_mae": float(np.mean(syl_err)),
+        "syl_exact_acc": float(np.mean(syl_err == 0)),
+        "syl_acc_pm1": float(np.mean(syl_err <= 1)),
+        "syl_acc_pm2": float(np.mean(syl_err <= 2)),
+        "en_mae": float(np.mean(en_err)),
+        "coverage_rate": float(np.mean(canvas_len >= required_len)),
+        "mean_wasted_slots": float(np.mean(canvas_len - required_len)),
+    }
+
+
+class SyllableLengthTrainer(DiscreteDiffusionTrainer):
+    """Trainer for the separate Vietnamese syllable-count length predictor stage.
+
+    Skips the diffusion forward pass entirely and trains only
+    ``SyllableLengthPredictor`` on projected audio embeddings.
+    """
+
+    def __init__(self, *args, compute_metrics=None, **kwargs):
+        """Initialize SyllableLengthTrainer with default length-stage metrics."""
+        if compute_metrics is None:
+            compute_metrics = compute_length_metrics
+        train_args = (
+            kwargs.get("args")
+            if "args" in kwargs
+            else (args[1] if len(args) > 1 else None)
+        )
+        if train_args is not None:
+            train_args.remove_unused_columns = False
+        super().__init__(*args, compute_metrics=compute_metrics, **kwargs)
+
+    @staticmethod
+    def _resolve_true_en_count(
+        inputs: dict[str, Any], raw_model: nn.Module, device: torch.device
+    ) -> torch.Tensor:
+        """Return ground-truth English content token count ``[B]``."""
+        net_input = inputs["net_input"]
+        if "en_token_count" in net_input:
+            return net_input["en_token_count"].to(device=device, dtype=torch.long)
+        tgt = inputs["target"].to(device=device)
+        valid_tgt = (
+            tgt.ne(raw_model.pad_id)
+            & tgt.ne(raw_model.bos_id)
+            & tgt.ne(raw_model.eos_id)
+        )
+        return valid_tgt.sum(dim=-1).long()
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        """Compute ``CE_syl + CE_en + 0.1 * SmoothL1_syl`` without running diffusion.
+
+        Args:
+            model: Diffusion model owning a frozen generator and trainable
+                ``syllable_length_predictor``.
+            inputs: Collated batch dictionary.
+            return_outputs: Whether to return predictor outputs alongside loss.
+            **kwargs: Unused additional Trainer arguments.
+
+        Returns:
+            Scalar loss tensor, or ``(loss, outputs)`` if ``return_outputs`` is True.
+        """
+        raw_model = model.module if hasattr(model, "module") else model
+        net_input = inputs["net_input"]
+        with torch.no_grad():
+            audio_embeds, audio_mask = raw_model.encode_audio_for_length(
+                audio_features=net_input.get("audio_features"),
+                audio_attention_mask=net_input.get("audio_attention_mask"),
+                precomputed_audio_embeds=net_input.get("precomputed_audio_embeds"),
+                precomputed_audio_mask=net_input.get("precomputed_audio_mask"),
+            )
+
+        predictor = raw_model.syllable_length_predictor
+        pred_dtype = next(predictor.parameters()).dtype
+        true_syl = net_input["vi_syllable_count"].to(
+            device=audio_embeds.device, dtype=torch.long
+        )
+        true_en = self._resolve_true_en_count(inputs, raw_model, audio_embeds.device)
+
+        outputs = predictor(
+            audio_embeds.to(dtype=pred_dtype),
+            audio_mask,
+            true_syllable_count=true_syl,
+        )
+        loss, loss_parts = predictor.compute_loss(outputs, true_syl, true_en)
+        outputs["loss_parts"] = loss_parts
+        return (loss, outputs) if return_outputs else loss
+
+    @torch.no_grad()
+    def prediction_step(
+        self,
+        model: nn.Module,
+        inputs: dict[str, torch.Tensor | Any],
+        prediction_loss_only: bool,
+        ignore_keys: list[str] | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Evaluate length predictor end-to-end without teacher forcing on syllables.
+
+        Args:
+            model: Model being evaluated.
+            inputs: Collated evaluation batch.
+            prediction_loss_only: Whether to skip metric tensor construction.
+            ignore_keys: Unused keys to ignore.
+
+        Returns:
+            Tuple of ``(loss, preds, labels)`` tensors for ``compute_length_metrics``.
+        """
+        inputs = self._prepare_inputs(inputs)
+        raw_model = model.module if hasattr(model, "module") else model
+        net_input = inputs["net_input"]
+
+        audio_embeds, audio_mask = raw_model.encode_audio_for_length(
+            audio_features=net_input.get("audio_features"),
+            audio_attention_mask=net_input.get("audio_attention_mask"),
+            precomputed_audio_embeds=net_input.get("precomputed_audio_embeds"),
+            precomputed_audio_mask=net_input.get("precomputed_audio_mask"),
+        )
+        predictor = raw_model.syllable_length_predictor
+        pred_dtype = next(predictor.parameters()).dtype
+        audio_embeds_cast = audio_embeds.to(dtype=pred_dtype)
+
+        true_syl = net_input["vi_syllable_count"].to(
+            device=audio_embeds.device, dtype=torch.long
+        )
+        true_en = self._resolve_true_en_count(inputs, raw_model, audio_embeds.device)
+
+        tf_outputs = predictor(
+            audio_embeds_cast, audio_mask, true_syllable_count=true_syl
+        )
+        loss, _ = predictor.compute_loss(tf_outputs, true_syl, true_en)
+
+        if prediction_loss_only:
+            return (loss.detach(), None, None)
+
+        infer_outputs = predictor(
+            audio_embeds_cast, audio_mask, true_syllable_count=None
+        )
+        pred_syl = infer_outputs["pred_syllable_count"]
+        pred_en = infer_outputs["pred_en_len"]
+
+        gen_args = getattr(self.generator, "args", None)
+        ratio = float(getattr(gen_args, "infer_buffer_ratio", 0.1))
+        buf_min = int(getattr(gen_args, "infer_buffer_min", 2))
+        max_tgt = int(
+            getattr(raw_model.args, "max_target_len", predictor.max_target_len)
+        )
+
+        canvas_lens = torch.tensor(
+            [
+                compute_canvas_length(
+                    int(p.item()),
+                    infer_buffer_ratio=ratio,
+                    infer_buffer_min=buf_min,
+                    max_target_len=max_tgt,
+                )
+                for p in pred_en
+            ],
+            device=loss.device,
+            dtype=torch.float32,
+        )
+
+        preds = torch.stack(
+            [pred_syl.float(), pred_en.float(), canvas_lens], dim=-1
+        ).to(loss.device)
+        labels = torch.stack([true_syl.float(), true_en.float()], dim=-1).to(
+            loss.device
+        )
+        return (loss.detach(), preds, labels)
 
 
 # =============================================================================

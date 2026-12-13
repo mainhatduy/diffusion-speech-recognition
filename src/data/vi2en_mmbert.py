@@ -126,6 +126,15 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         active_length = len(concatenated)
         target_tgt = [bos_id] + tgt + [eos_id]
 
+        raw_syl = row.get("vi_syllable_count")
+        if raw_syl is not None:
+            vi_syllable_count = int(raw_syl)
+        else:
+            vi_text = str(row.get("vi_text") or "").strip()
+            vi_syllable_count = len(vi_text.split()) if vi_text else 0
+        raw_en_count = row.get("en_token_count")
+        en_token_count = int(raw_en_count) if raw_en_count is not None else len(tgt)
+
         return {
             "id": sample_counter,
             "source": torch.tensor(concatenated, dtype=torch.long),
@@ -133,6 +142,8 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
             "src_length": src_length,
             "active_length": active_length,
             "precomputed_audio_embeds": audio_embeds_tensor,
+            "vi_syllable_count": vi_syllable_count,
+            "en_token_count": en_token_count,
         }
 
     def __iter__(self):

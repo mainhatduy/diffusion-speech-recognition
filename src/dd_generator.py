@@ -30,6 +30,8 @@ class DiscreteDiffusionGeneratorArguments:
     bleu_tokenize: str = field(default="13a")
     return_history: bool = field(default=False)
     temperature: float = field(default=0.8)
+    infer_buffer_ratio: float = field(default=0.1)
+    infer_buffer_min: int = field(default=2)
 
 
 def topk_masking(scores, cutoff_len, stochastic=False, temp=1.0):
@@ -655,7 +657,29 @@ class DiscreteDiffusionGenerator:
             oracle_length=self.args.oracle_length,
             length_beam=self.args.length_beam,
             mbr=self.args.mbr,
+            audio_features=audio_features,
+            audio_attention_mask=audio_attention_mask,
+            precomputed_audio_embeds=precomputed_audio_embeds,
+            precomputed_audio_mask=precomputed_audio_mask,
+            infer_buffer_ratio=getattr(self.args, "infer_buffer_ratio", None),
+            infer_buffer_min=getattr(self.args, "infer_buffer_min", None),
         )
+        repeat_factor = max(1, int(self.args.length_beam)) * max(1, int(self.args.mbr))
+        if repeat_factor > 1:
+            if audio_features is not None:
+                audio_features = audio_features.repeat_interleave(repeat_factor, dim=0)
+            if audio_attention_mask is not None:
+                audio_attention_mask = audio_attention_mask.repeat_interleave(
+                    repeat_factor, dim=0
+                )
+            if precomputed_audio_embeds is not None:
+                precomputed_audio_embeds = precomputed_audio_embeds.repeat_interleave(
+                    repeat_factor, dim=0
+                )
+            if precomputed_audio_mask is not None:
+                precomputed_audio_mask = precomputed_audio_mask.repeat_interleave(
+                    repeat_factor, dim=0
+                )
         prev_decoder_out = prev_decoder_out._replace(
             step=0, max_step=self.args.max_iterations
         )
@@ -707,14 +731,37 @@ class DiscreteDiffusionGenerator:
         )
         precomputed_audio_mask = inputs["net_input"].get("precomputed_audio_mask", None)
 
-        partial_masks, prev_decoder_out = model.initialize_decode_samples(
+        raw_model = model.module if hasattr(model, "module") else model
+        partial_masks, prev_decoder_out = raw_model.initialize_decode_samples(
             src_tokens,
             partial_masks,
             prefix_masks,
             oracle_length=self.args.oracle_length,
             length_beam=self.args.length_beam,
             mbr=self.args.mbr,
+            audio_features=audio_features,
+            audio_attention_mask=audio_attention_mask,
+            precomputed_audio_embeds=precomputed_audio_embeds,
+            precomputed_audio_mask=precomputed_audio_mask,
+            infer_buffer_ratio=getattr(self.args, "infer_buffer_ratio", None),
+            infer_buffer_min=getattr(self.args, "infer_buffer_min", None),
         )
+        repeat_factor = max(1, int(self.args.length_beam)) * max(1, int(self.args.mbr))
+        if repeat_factor > 1:
+            if audio_features is not None:
+                audio_features = audio_features.repeat_interleave(repeat_factor, dim=0)
+            if audio_attention_mask is not None:
+                audio_attention_mask = audio_attention_mask.repeat_interleave(
+                    repeat_factor, dim=0
+                )
+            if precomputed_audio_embeds is not None:
+                precomputed_audio_embeds = precomputed_audio_embeds.repeat_interleave(
+                    repeat_factor, dim=0
+                )
+            if precomputed_audio_mask is not None:
+                precomputed_audio_mask = precomputed_audio_mask.repeat_interleave(
+                    repeat_factor, dim=0
+                )
         prev_decoder_out = prev_decoder_out._replace(
             step=0, max_step=self.args.max_iterations
         )
@@ -760,7 +807,7 @@ class DiscreteDiffusionGenerator:
                 score = None
             else:
                 scores = scores[cutoff]
-                score = scores.mean().item()
+                score = scores.mean().item() if len(scores) > 0 else float("-inf")
             ret_dict = {
                 "tokens": tokens,
                 "positional_scores": scores,

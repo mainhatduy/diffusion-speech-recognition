@@ -57,6 +57,7 @@ def main():
 
     model_args = all_args["model"]
     data_args = all_args["data"]
+    gen_args = all_args.get("generator", {})
 
     # Load tokenizer
     # If saved tokenizer exists in experiment_dir, load it from there to preserve added tokens
@@ -120,6 +121,13 @@ def main():
         argmax_decoding=True,  # Add this for deterministic inference
         dataset_type=data_args.get("dataset_type", "bilingual"),
         audio_encoder_name=data_args.get("audio_encoder_name", "facebook/mms-300m"),
+        length_mode=model_args.get("length_mode", "legacy"),
+        max_syllables=model_args.get("max_syllables", 128),
+        max_target_len=model_args.get("max_target_len", 128),
+        syllable_length_nhead=model_args.get("syllable_length_nhead", 4),
+        syllable_length_dropout=model_args.get("syllable_length_dropout", 0.1),
+        infer_buffer_ratio=gen_args.get("infer_buffer_ratio", 0.1),
+        infer_buffer_min=gen_args.get("infer_buffer_min", 2),
     )
 
     # Update config auto_map
@@ -181,6 +189,13 @@ def main():
         repo_id=repo_id,
         repo_type="model",
         commit_message="Update learned remasking",
+    )
+    api.upload_file(
+        path_or_fileobj="src/model/syllable_length_predictor.py",
+        path_in_repo="syllable_length_predictor.py",
+        repo_id=repo_id,
+        repo_type="model",
+        commit_message="Update syllable length predictor",
     )
 
     # Create and upload README.md

@@ -167,8 +167,8 @@ def load_model_tokenizer(model_args, do_train):
     if pretrained is not None:
         model = AutoModelForMaskedLM.from_pretrained(pretrained, **model_kwargs)
     else:
+        model_kwargs.pop("cache_dir", None)
         if isinstance(config, PretrainedConfig):
-            model_kwargs.pop("cache_dir", None)
             model = AutoModelForMaskedLM.from_config(config, **model_kwargs)
         else:
             model = AutoModelForMaskedLM.from_config(backbone_cfg, **model_kwargs)

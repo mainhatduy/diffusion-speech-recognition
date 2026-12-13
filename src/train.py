@@ -33,6 +33,8 @@ from trainer.dd_trainer import (
     DiscreteDiffusionTrainer,
     DiscreteDiffusionTrainingArguments,
     StreamingDiffusionTrainer,
+    SyllableLengthTrainer,
+    compute_length_metrics,
 )
 from utils import argument_filter, is_master, load_ckpt, load_model_tokenizer
 
@@ -148,24 +150,33 @@ def main():
     if train_args.finetune_from_model is not None:
         model = load_ckpt(model, train_args.finetune_from_model)
 
+    if getattr(train_args, "length_training_stage", False):
+        model.configure_length_training(True)
+
     # build trainer
     metric = None
-    if train_args.eval_metrics:  # multi-metric path (eval_metrics list takes priority)
-        metric = MultiMetric(train_args.eval_metrics)
-    elif train_args.eval_metric == "bleu":
-        metric = MergeBLEU()
-    elif train_args.eval_metric == "rouge":
-        metric = MergeRouge()
-    elif train_args.eval_metric == "wer":
-        metric = MergeWER()
-    if getattr(data_args, "enable_streaming_architecture", False):
-        Trainer = StreamingDiffusionTrainer
+    if getattr(train_args, "length_training_stage", False):
+        metric = compute_length_metrics
+        Trainer = SyllableLengthTrainer
     else:
-        Trainer = (
-            DiscreteDiffusionTrainer
-            if not train_args.train_length
-            else DiscreteDiffusionLengthTrainer
-        )
+        if (
+            train_args.eval_metrics
+        ):  # multi-metric path (eval_metrics list takes priority)
+            metric = MultiMetric(train_args.eval_metrics)
+        elif train_args.eval_metric == "bleu":
+            metric = MergeBLEU()
+        elif train_args.eval_metric == "rouge":
+            metric = MergeRouge()
+        elif train_args.eval_metric == "wer":
+            metric = MergeWER()
+        if getattr(data_args, "enable_streaming_architecture", False):
+            Trainer = StreamingDiffusionTrainer
+        else:
+            Trainer = (
+                DiscreteDiffusionTrainer
+                if not train_args.train_length
+                else DiscreteDiffusionLengthTrainer
+            )
     trainer = Trainer(
         model=model,
         args=train_args,

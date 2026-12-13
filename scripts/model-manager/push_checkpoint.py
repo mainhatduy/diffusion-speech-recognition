@@ -64,6 +64,7 @@ def push_checkpoint_to_hub(
         ("src/model/configuration_dlm.py", "configuration_dlm.py"),
         ("src/model/modeling_dlm.py", "modeling_dlm.py"),
         ("src/model/remasking.py", "remasking.py"),
+        ("src/model/syllable_length_predictor.py", "syllable_length_predictor.py"),
         ("src/dd_generator.py", "dd_generator.py"),
     ]:
         full_path = os.path.join(base_dir, code_file)

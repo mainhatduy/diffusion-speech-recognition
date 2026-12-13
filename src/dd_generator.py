@@ -30,8 +30,8 @@ class DiscreteDiffusionGeneratorArguments:
     bleu_tokenize: str = field(default="13a")
     return_history: bool = field(default=False)
     temperature: float = field(default=0.8)
-    infer_buffer_ratio: float = field(default=0.1)
-    infer_buffer_min: int = field(default=2)
+    infer_buffer_ratio: float | None = field(default=None)
+    infer_buffer_min: int | None = field(default=None)
 
 
 def topk_masking(scores, cutoff_len, stochastic=False, temp=1.0):

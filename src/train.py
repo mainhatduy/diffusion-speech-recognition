@@ -138,6 +138,10 @@ def main():
         model_args.enable_streaming_architecture = (
             data_args.enable_streaming_architecture
         )
+    if getattr(gen_args, "infer_buffer_ratio", None) is not None:
+        model_args.infer_buffer_ratio = gen_args.infer_buffer_ratio
+    if getattr(gen_args, "infer_buffer_min", None) is not None:
+        model_args.infer_buffer_min = gen_args.infer_buffer_min
     model, tokenizer = load_model_tokenizer(model_args, do_train=True)
 
     # load datasets
@@ -196,6 +200,27 @@ def main():
 
     # train!
     trainer.train(resume_from_checkpoint=train_args.resume_from_checkpoint)
+
+    if (
+        getattr(train_args, "length_training_stage", False)
+        and data_args.dataset_type == "vi2en_mmbert"
+    ):
+        from data.vi2en_mmbert import StreamingVi2EnMmBertDataset
+
+        dev_set = StreamingVi2EnMmBertDataset.load_dev_data(
+            data_args, tokenizer, model_args=model_args
+        )
+        if dev_set is not None:
+            trainer.calibrate_buffer(
+                dev_set,
+                coverage_target=getattr(train_args, "length_coverage_target", 0.97),
+                save_checkpoint=True,
+            )
+        elif is_master():
+            print(
+                "[train] Skipping inference buffer calibration: no data/dev/*.parquet "
+                "found (never falling back to data/validation)."
+            )
 
 
 if __name__ == "__main__":

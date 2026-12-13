@@ -100,6 +100,12 @@ class DiscreteDiffusionDataArguments:
         default=500,
         metadata={"help": "Number of validation samples for streaming dataset."},
     )
+    dev_streaming_size: int | None = field(
+        default=None,
+        metadata={
+            "help": "Optional sample cap for dev split used in buffer calibration."
+        },
+    )
     use_ram_cache: bool = field(
         default=False,
         metadata={

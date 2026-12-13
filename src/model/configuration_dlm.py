@@ -40,6 +40,7 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         syllable_length_dropout=0.1,
         infer_buffer_ratio=0.1,
         infer_buffer_min=2,
+        length_coverage_target=0.97,
         # === Streaming-specific fields ===
         num_ergodic_layers=6,
         ergodic_window_left=64,
@@ -100,6 +101,7 @@ class DiscreteDiffusionConfig(PretrainedConfig):
             syllable_length_dropout: Dropout probability in SyllableLengthPredictor.
             infer_buffer_ratio: Multiplicative inference canvas buffer ratio.
             infer_buffer_min: Additive minimum inference canvas buffer slots.
+            length_coverage_target: Coverage target used for dev buffer calibration.
             num_ergodic_layers: Number of ergodic layers in streaming backbone.
             ergodic_window_left: Left context window for ergodic attention.
             ergodic_window_right: Right context window for ergodic attention.
@@ -161,6 +163,7 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         self.syllable_length_dropout = syllable_length_dropout
         self.infer_buffer_ratio = infer_buffer_ratio
         self.infer_buffer_min = infer_buffer_min
+        self.length_coverage_target = length_coverage_target
 
         # Streaming fields
         self.num_ergodic_layers = num_ergodic_layers

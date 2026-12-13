@@ -66,7 +66,9 @@ def main():
         config = json.load(f)
     model_args = config["model"]
     acceptable_model_args_keys = {
-        item.name for item in dataclasses.fields(DiscreteDiffusionModelArguments)
+        item.name
+        for item in dataclasses.fields(DiscreteDiffusionModelArguments)
+        if item.init
     }
     for key in list(model_args.keys()):
         if key not in acceptable_model_args_keys:

@@ -58,6 +58,7 @@ def main():
     model_args = all_args["model"]
     data_args = all_args["data"]
     gen_args = all_args.get("generator", {})
+    train_args = all_args.get("train", {})
 
     # Load tokenizer
     # If saved tokenizer exists in experiment_dir, load it from there to preserve added tokens
@@ -126,8 +127,17 @@ def main():
         max_target_len=model_args.get("max_target_len", 128),
         syllable_length_nhead=model_args.get("syllable_length_nhead", 4),
         syllable_length_dropout=model_args.get("syllable_length_dropout", 0.1),
-        infer_buffer_ratio=gen_args.get("infer_buffer_ratio", 0.1),
-        infer_buffer_min=gen_args.get("infer_buffer_min", 2),
+        infer_buffer_ratio=(
+            gen_args.get("infer_buffer_ratio")
+            if gen_args.get("infer_buffer_ratio") is not None
+            else model_args.get("infer_buffer_ratio", 0.1)
+        ),
+        infer_buffer_min=(
+            gen_args.get("infer_buffer_min")
+            if gen_args.get("infer_buffer_min") is not None
+            else model_args.get("infer_buffer_min", 2)
+        ),
+        length_coverage_target=train_args.get("length_coverage_target", 0.97),
     )
 
     # Update config auto_map

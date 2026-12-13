@@ -26,6 +26,7 @@
     "train_buffer_ratio": 0.25,
     "train_buffer_min": 4,
     "length_training_stage": true,
+    "length_coverage_target": 0.97,
     "length_mode": "syllable",
     "max_syllables": 128,
     "max_target_len": 128,

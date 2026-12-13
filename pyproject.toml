@@ -45,7 +45,11 @@ dependencies = [
 [dependency-groups]
 dev = [
     "deptry>=0.25.1",
+    "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
 
 [tool.deptry]
 known_first_party = ["data", "model", "utils", "dd_generator", "trainer", "configuration_dlm", "interactive"]

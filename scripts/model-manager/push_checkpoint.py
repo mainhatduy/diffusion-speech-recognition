@@ -41,6 +41,7 @@ def push_checkpoint_to_hub(
         "tokenizer.json",
         "tokenizer_config.json",
         "special_tokens_map.json",
+        "vocab_map.json",
     ]
     for filename in meta_files:
         local_file_path = os.path.join(experiment_dir, filename)
@@ -59,6 +60,7 @@ def push_checkpoint_to_hub(
     # Try to find custom code files by checking relative to current directory and workspace root
     base_dir = os.getcwd()
     for code_file, path_in_repo in [
+        ("src/model/backbones.py", "backbones.py"),
         ("src/model/configuration_dlm.py", "configuration_dlm.py"),
         ("src/model/modeling_dlm.py", "modeling_dlm.py"),
         ("src/model/remasking.py", "remasking.py"),

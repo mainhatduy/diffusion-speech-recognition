@@ -170,6 +170,24 @@ class DiscreteDiffusionModelArguments:
         default=0.1,
         metadata={"help": "Dropout probability in SyllableLengthPredictor."},
     )
+    skip_legacy_length_head: bool = field(
+        default=False,
+        metadata={
+            "help": "Skip instantiating legacy length_trm and length_predictor when train_length is False."
+        },
+    )
+    load_audio_encoder: bool = field(
+        default=True,
+        metadata={
+            "help": "Load the audio encoder module. Set False when training exclusively on precomputed audio embeddings."
+        },
+    )
+    audio_hidden_size: int | None = field(
+        default=None,
+        metadata={
+            "help": "Precomputed audio embedding hidden dimension used when load_audio_encoder=False."
+        },
+    )
 
     def __post_init__(self):
         """Handle backward compatibility warnings and attribute setting."""
@@ -583,45 +601,59 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
             "vi2en_mmbert",
         ]
         if self.has_audio_encoder:
-            audio_encoder_name = getattr(
-                args, "audio_encoder_name", "facebook/mms-300m"
-            )
-            pretrained_audio_encoder = getattr(args, "pretrained_audio_encoder", True)
-            if "moonshine" in audio_encoder_name:
-                from transformers import MoonshineStreamingModel
+            load_audio_encoder = getattr(args, "load_audio_encoder", True)
+            if load_audio_encoder:
+                audio_encoder_name = getattr(
+                    args, "audio_encoder_name", "facebook/mms-300m"
+                )
+                pretrained_audio_encoder = getattr(
+                    args, "pretrained_audio_encoder", True
+                )
+                if "moonshine" in audio_encoder_name:
+                    from transformers import MoonshineStreamingModel
 
-                if pretrained_audio_encoder:
-                    moonshine_model = MoonshineStreamingModel.from_pretrained(
-                        audio_encoder_name, cache_dir=args.cache_dir
-                    )
+                    if pretrained_audio_encoder:
+                        moonshine_model = MoonshineStreamingModel.from_pretrained(
+                            audio_encoder_name, cache_dir=args.cache_dir
+                        )
+                    else:
+                        from transformers import AutoConfig
+
+                        moonshine_config = AutoConfig.from_pretrained(
+                            audio_encoder_name, cache_dir=args.cache_dir
+                        )
+                        moonshine_model = MoonshineStreamingModel(moonshine_config)
+                    self.audio_encoder = moonshine_model.encoder
                 else:
-                    from transformers import AutoConfig
+                    if pretrained_audio_encoder:
+                        self.audio_encoder = Wav2Vec2Model.from_pretrained(
+                            audio_encoder_name, cache_dir=args.cache_dir
+                        )
+                    else:
+                        from transformers import AutoConfig
 
-                    moonshine_config = AutoConfig.from_pretrained(
-                        audio_encoder_name, cache_dir=args.cache_dir
-                    )
-                    moonshine_model = MoonshineStreamingModel(moonshine_config)
-                self.audio_encoder = moonshine_model.encoder
+                        wav2vec2_config = AutoConfig.from_pretrained(
+                            audio_encoder_name, cache_dir=args.cache_dir
+                        )
+                        self.audio_encoder = Wav2Vec2Model(wav2vec2_config)
+                # Freeze the audio encoder
+                for param in self.audio_encoder.parameters():
+                    param.requires_grad = False
+                self.audio_encoder.eval()
+
+                audio_hidden_size = (
+                    self.audio_encoder.config.hidden_size
+                )  # 1024 for mms-300m
             else:
-                if pretrained_audio_encoder:
-                    self.audio_encoder = Wav2Vec2Model.from_pretrained(
-                        audio_encoder_name, cache_dir=args.cache_dir
+                audio_hidden_size = getattr(args, "audio_hidden_size", None)
+                if audio_hidden_size is None or int(audio_hidden_size) <= 0:
+                    raise ValueError(
+                        "audio_hidden_size must be set to a positive integer when "
+                        "load_audio_encoder=False."
                     )
-                else:
-                    from transformers import AutoConfig
+                audio_hidden_size = int(audio_hidden_size)
+                self.audio_encoder = None
 
-                    wav2vec2_config = AutoConfig.from_pretrained(
-                        audio_encoder_name, cache_dir=args.cache_dir
-                    )
-                    self.audio_encoder = Wav2Vec2Model(wav2vec2_config)
-            # Freeze the audio encoder
-            for param in self.audio_encoder.parameters():
-                param.requires_grad = False
-            self.audio_encoder.eval()
-
-            audio_hidden_size = (
-                self.audio_encoder.config.hidden_size
-            )  # 1024 for mms-300m
             self.audio_projector = nn.Linear(audio_hidden_size, self.config.hidden_size)
 
             audio_fusion_strategy = getattr(args, "audio_fusion_strategy", "prefix")
@@ -712,22 +744,29 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
             self.modality_embedding = None
 
         # length predictor
-        self.length_trm = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(
-                d_model=self.config.hidden_size,
-                nhead=self.config.num_attention_heads,
-                dim_feedforward=self.config.intermediate_size,
-                batch_first=True,
-            ),
-            num_layers=1,
-        )
-        self.length_predictor = nn.Sequential(
-            nn.Linear(self.config.hidden_size, self.config.intermediate_size),
-            nn.Tanh(),
-            nn.Linear(
-                self.config.intermediate_size, self.config.max_position_embeddings
-            ),
-        )
+        skip_legacy_length = bool(
+            getattr(args, "skip_legacy_length_head", False)
+        ) and not bool(getattr(args, "train_length", False))
+        if skip_legacy_length:
+            self.length_trm = None
+            self.length_predictor = None
+        else:
+            self.length_trm = nn.TransformerEncoder(
+                nn.TransformerEncoderLayer(
+                    d_model=self.config.hidden_size,
+                    nhead=self.config.num_attention_heads,
+                    dim_feedforward=self.config.intermediate_size,
+                    batch_first=True,
+                ),
+                num_layers=1,
+            )
+            self.length_predictor = nn.Sequential(
+                nn.Linear(self.config.hidden_size, self.config.intermediate_size),
+                nn.Tanh(),
+                nn.Linear(
+                    self.config.intermediate_size, self.config.max_position_embeddings
+                ),
+            )
 
         # Replace RobertaLayers with CrossAttnRobertaLayer if strategy is deep_cross_attn
         audio_fusion_strategy = getattr(args, "audio_fusion_strategy", "prefix")
@@ -848,6 +887,11 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         Returns:
             Logits tensor over possible output lengths.
         """
+        if self.length_trm is None or self.length_predictor is None:
+            raise RuntimeError(
+                "Legacy length head is disabled (skip_legacy_length_head=True). "
+                "Use oracle_length=True or length_mode='syllable'."
+            )
         attention_mask = input_ids.ne(self.pad_id).int()
         with torch.no_grad():
             _embeds = self.backbone_adapter.embed_tokens(input_ids)
@@ -937,6 +981,12 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
                 audio_embeds = self.audio_projector(precomputed_audio_embeds)
                 audio_attn = precomputed_audio_mask
             elif self.has_audio_encoder and audio_features is not None:
+                if self.audio_encoder is None:
+                    raise RuntimeError(
+                        "Raw audio_features were passed at runtime, but audio_encoder is "
+                        "not loaded (load_audio_encoder=False). Pass precomputed_audio_embeds "
+                        "or set load_audio_encoder=True."
+                    )
                 with torch.no_grad():
                     audio_outputs = self.audio_encoder(
                         audio_features, attention_mask=audio_attention_mask
@@ -1005,6 +1055,12 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
                     device=audio_embeds.device,
                 )
         elif self.has_audio_encoder and audio_features is not None:
+            if self.audio_encoder is None:
+                raise RuntimeError(
+                    "Raw audio_features were passed at runtime, but audio_encoder is "
+                    "not loaded (load_audio_encoder=False). Pass precomputed_audio_embeds "
+                    "or set load_audio_encoder=True."
+                )
             with torch.no_grad():
                 audio_outputs = self.audio_encoder(
                     audio_features, attention_mask=audio_attention_mask
@@ -1098,9 +1154,8 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
             if T_audio > 0:
                 outputs = outputs[:, T_audio:]
 
-        if not (~torch.isnan(outputs)).all():
-            outputs.masked_fill_(outputs.isnan(), 0)
-            print("nan bug!")
+        if not self.training and not torch.isfinite(outputs).all():
+            outputs = torch.nan_to_num(outputs, nan=0.0)
 
         outputs = outputs[loss_mask] if loss_mask is not None else outputs
         if remask_only:

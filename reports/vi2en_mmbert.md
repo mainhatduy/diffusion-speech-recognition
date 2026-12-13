@@ -2,31 +2,31 @@
 
 Evaluation report for offline Vietnamese-to-English (`vi -> en`) discrete diffusion speech translation models on `aiai-laboratory/vietspeech-validation-translated`.
 
-## Comparison Table
+## Comparison Table (100-Sample Validation Benchmark)
 
-| Metric | v1 (predicted) | New Model (oracle) | New Model (predicted) |
+| Metric | v1 (predicted) | mmBERT-small pilot 10k (oracle) | New Model (predicted) |
 | --- | ---: | ---: | ---: |
-| BLEU-1 (norm) | 38.02 | TBD | TBD |
-| BLEU-2 (norm) | 28.83 | TBD | TBD |
-| BLEU-3 (norm) | 22.51 | TBD | TBD |
-| BLEU-4 (norm) | 17.74 | TBD | TBD |
-| BLEU-1 (raw) | 28.67 | TBD | TBD |
-| BLEU-2 (raw) | 19.85 | TBD | TBD |
-| BLEU-3 (raw) | 13.99 | TBD | TBD |
-| BLEU-4 (raw) | 9.90 | TBD | TBD |
-| chrF++ (norm) | 40.07 | TBD | TBD |
-| chrF++ (raw) | 33.17 | TBD | TBD |
-| Avg time / sample (s) | 0.097s | TBD | TBD |
-| RTF | 0.0238 | TBD | TBD |
-| Speed (tok/s) | 162.7 | TBD | TBD |
-| Mean pred length (tok) | 15.81 | TBD | TBD |
-| Mean ref length (tok) | N/A | TBD | TBD |
-| Length ratio (pred/ref) | N/A | TBD | TBD |
-| Canvas cut rate | N/A | TBD | TBD |
-| 3-gram repeat rate | 0.110 | TBD | TBD |
-| Non-Latin char rate | 0.060 | TBD | TBD |
+| BLEU-1 (norm) | 38.02 | 34.81 | TBD |
+| BLEU-2 (norm) | 28.83 | 24.43 | TBD |
+| BLEU-3 (norm) | 22.51 | 17.43 | TBD |
+| BLEU-4 (norm) | 17.74 | 12.83 | TBD |
+| BLEU-1 (raw) | 28.67 | 38.51 | TBD |
+| BLEU-2 (raw) | 19.85 | 26.25 | TBD |
+| BLEU-3 (raw) | 13.99 | 18.75 | TBD |
+| BLEU-4 (raw) | 9.90 | 13.75 | TBD |
+| chrF++ (norm) | 40.07 | 32.01 | TBD |
+| chrF++ (raw) | 33.17 | 31.92 | TBD |
+| Avg time / sample (s) | 0.097s | 0.045s | TBD |
+| RTF | 0.0238 | 0.0110 | TBD |
+| Speed (tok/s) | 162.7 | 302.9 | TBD |
+| Mean pred length (tok) | 15.81 | 13.56 | TBD |
+| Mean ref length (tok) | N/A | 14.24 | TBD |
+| Length ratio (pred/ref) | N/A | 0.952 | TBD |
+| Canvas cut rate | N/A | 0.000 | TBD |
+| 3-gram repeat rate | 0.110 | 0.000 | TBD |
+| Non-Latin char rate | 0.060 | 0.000 | TBD |
 
-> Note: Only the v1 baseline JSON was provided. Placeholder columns for the new mmBERT-small model (`oracle` and `predicted` length) are marked `TBD` until those evaluation JSON files are passed to `make_vi2en_report.py`.
+> Note: `mmBERT-small pilot 10k (oracle)` comes from [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot) (`checkpoint-8000`) evaluated with oracle target length on `1x H100 80GB`. The `New Model (predicted)` column remains `TBD` until a syllable length predictor is trained and evaluated. See [`reports/vi2en_mmbert_pilot_10k.md`](vi2en_mmbert_pilot_10k.md) for the full 10,261-sample split results, learning curve, and optimization sweep.
 
 ## Metric Definitions
 
@@ -44,39 +44,41 @@ Evaluation report for offline Vietnamese-to-English (`vi -> en`) discrete diffus
 
 ## Qualitative Samples (First 20)
 
-| # | Reference | v1 (predicted) | New Model (oracle) | New Model (predicted) |
+| # | Reference | v1 (predicted) | mmBERT-small pilot 10k (oracle) | New Model (predicted) |
 | ---: | --- | --- | --- | --- |
-| 1 | Mir Tobacco Company, 1929 | the company of the tobaccos is one thousand nine hundred twenty nine | TBD | TBD |
-| 2 | They may try to exert more control over their environment or circumstances. | they can try to gain more control over their environment or their circumstances | TBD | TBD |
-| 3 | If the kids want to eat anything, let them eat it. | some victims wounded and missings reported that | TBD | TBD |
-| 4 | Therefore, divide the feng land into five parts. | therefore divide the soil into five parts | TBD | TBD |
-| 5 | They consider me a future friend; after that, I got another pen name: Ant. | so that they can be like their true friends in the future i vell added a more title na na little ants in the future | TBD | TBD |
-| 6 | Continue eating and watch as the heavy drinkers compete in drinking contests. | continue to enjoy meals and watch the high ranking seniors compete against each other | TBD | TBD |
-| 7 | I wonder if there’s anything wrong with the junior manager. | i wonder what the former manager is doing | TBD | TBD |
-| 8 | But it doesn’t mean they’re husband and wife yet. | but it s not a desperate meaning yet | TBD | TBD |
-| 9 | Those who give are much happier. | those who give it away will be much happier than others | TBD | TBD |
-| 10 | Having been enamored with the beautiful queen since before. | who has fallen for the beautiful queen before | TBD | TBD |
-| 11 | I always feel that this person’s recognition is extremely valuable to me. | additionally it will refuse to enter if found with a criminal record charge at the border | TBD | TBD |
-| 12 | Because of that kid, my family had to accept her as a daughter-in-law. | perform excellently compared to their competitors | TBD | TBD |
-| 13 | The group’s YouTube channel has gained more popularity. | the group s youtube channel has received a lot of love | TBD | TBD |
-| 14 | Hey, Sian, I love her and I want to marry her. | listen siam i love nita and i want to marry her | TBD | TBD |
-| 15 | The pass showcased the English midfielder’s all-round ability | on may 30 the german national defense minister | TBD | TBD |
-| 16 | If you do what others do, you’ll only get what others have. | if you follow what the others do you ll only get what others have | TBD | TBD |
-| 17 | Probably she won’t eat it; you guys go ahead and eat. | i m not afraid of you at all | TBD | TBD |
-| 18 | Clearly, this has had a great effect. | clearly this has had a great effect on it | TBD | TBD |
-| 19 | Just as dawn broke and filial piety returned, the King of Zhao had died. | at dawn when the filialen returned the million king was dead | TBD | TBD |
-| 20 | People rummaged through the corpses of Muslims who had been brutally killed to see if their jackets or shoes were better than theirs. | people searched for mosss who who who killed them were fier brutally to see whether their jacket or their shoes were better than them or not | TBD | TBD |
+| 1 | Mir Tobacco Company, 1929 | the company of the tobaccos is one thousand nine hundred twenty nine | Imperial Company, 1929 | TBD |
+| 2 | They may try to exert more control over their environment or circumstances. | they can try to gain more control over their environment or their circumstances | to gain more control over their own environment or or circumstances. | TBD |
+| 3 | If the kids want to eat anything, let them eat it. | some victims wounded and missings reported that | media and injured people were sent sent to report to them. | TBD |
+| 4 | Therefore, divide the feng land into five parts. | therefore divide the soil into five parts | , they divided the land into five plots. | TBD |
+| 5 | They consider me a future friend; after that, I got another pen name: Ant. | so that they can be like their true friends in the future i vell added a more title na na little ants in the future | them to be friends in the future. How can I make a piece a piece? | TBD |
+| 6 | Continue eating and watch as the heavy drinkers compete in drinking contests. | continue to enjoy meals and watch the high ranking seniors compete against each other | and and watch the tall players compete up to with each other. | TBD |
+| 7 | I wonder if there’s anything wrong with the junior manager. | i wonder what the former manager is doing | , there’s no problem with anything running the business. | TBD |
+| 8 | But it doesn’t mean they’re husband and wife yet. | but it s not a desperate meaning yet | , but it’s not a mere of righteousness at all. | TBD |
+| 9 | Those who give are much happier. | those who give it away will be much happier than others | will be much happier people. | TBD |
+| 10 | Having been enamored with the beautiful queen since before. | who has fallen for the beautiful queen before | evokes the longing of the beautiful flowers from before. | TBD |
+| 11 | I always feel that this person’s recognition is extremely valuable to me. | additionally it will refuse to enter if found with a criminal record charge at the border | , they refuse to interfere if they identify the criminal victim in the. | TBD |
+| 12 | Because of that kid, my family had to accept her as a daughter-in-law. | perform excellently compared to their competitors | ing compared to the competitors of the competitors; it’s a well-of thing. | TBD |
+| 13 | The group’s YouTube channel has gained more popularity. | the group s youtube channel has received a lot of love | ’s drug to receive received much more affection. | TBD |
+| 14 | Hey, Sian, I love her and I want to marry her. | listen siam i love nita and i want to marry her | , I, I, N, and I want to marry her. | TBD |
+| 15 | The pass showcased the English midfielder’s all-round ability | on may 30 the german national defense minister | 30: German Minister of Defense Defense, Minister | TBD |
+| 16 | If you do what others do, you’ll only get what others have. | if you follow what the others do you ll only get what others have | follows what others do, you you’ll only get what others have. | TBD |
+| 17 | Probably she won’t eat it; you guys go ahead and eat. | i m not afraid of you at all | , I don’t eat. Mom Mom, I eat eat. | TBD |
+| 18 | Clearly, this has had a great effect. | clearly this has had a great effect on it | , this has made a great impact. | TBD |
+| 19 | Just as dawn broke and filial piety returned, the King of Zhao had died. | at dawn when the filialen returned the million king was dead | in the dawn morning of the emperor returning, the the million king died. | TBD |
+| 20 | People rummaged through the corpses of Muslims who had been brutally killed to see if their jackets or shoes were better than theirs. | people searched for mosss who who who killed them were fier brutally to see whether their jacket or their shoes were better than them or not | police who killed the dead bodies brutally to to see whether they’re their clothes or their shoes than than themselves or not. | TBD |
 
 ## Run Settings
 
-| Setting | v1 (predicted) |
-| --- | --- |
-| Model / Repo ID | aiai-laboratory/diffusion-speech-translation-from-vi-v1 |
-| Dataset ID | aiai-laboratory/vietspeech-validation-translated |
-| Limit | 100 |
-| Batch Size | 16 |
-| Iterations | 10 |
-| Strategy | reparam-uncond-deterministic-cosine |
-| Oracle Length (legacy) | False |
-| Max Length | 64 |
-| Device (requested) | None |
+| Setting | v1 (predicted) | mmBERT-small pilot 10k (oracle) |
+| --- | --- | --- |
+| Model / Repo ID | aiai-laboratory/diffusion-speech-translation-from-vi-v1 | aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot |
+| Checkpoint Format | legacy/v1 | pruned/mmBERT |
+| Dataset ID | aiai-laboratory/vietspeech-validation-translated | aiai-laboratory/vietspeech-validation-translated |
+| Split | validation | validation |
+| Limit | 100 | 100 |
+| Batch Size | 16 | 128 |
+| Iterations | 10 | 10 |
+| Strategy | reparam-uncond-deterministic-cosine | reparam-uncond-deterministic-cosine |
+| Length Mode / Oracle Length | False | oracle |
+| Max Length | 64 | 64 |
+| Device / GPU | None | cuda (`NVIDIA H100 80GB HBM3`) |

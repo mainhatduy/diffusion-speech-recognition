@@ -1,4 +1,4 @@
-"""Modal app for building the vi2en mmBERT dataset and training on 1x L40S.
+"""Modal app for building the vi2en mmBERT dataset and training on 1x L40S or H100.
 
 Usage:
     # Build missing dataset shards (2..151) on CPU workers + verify stats
@@ -7,14 +7,17 @@ Usage:
     # Stage full dataset onto the Modal Volume (/vol/data/full) for fast local I/O
     uv run modal run modal_app/train_app.py::stage_data
 
-    # Run L40S optimization ablation & batch size sweep
-    uv run modal run modal_app/train_app.py::benchmark_l40s
+    # Run fast GPU optimization sweep on H100 (or L40S)
+    uv run modal run modal_app/train_app.py --action benchmark --gpu h100
 
     # Run 500-step smoke training with final eval
-    uv run modal run modal_app/train_app.py::train --config configs/vi2en_mmbert_prefix.json --smoke
+    uv run modal run modal_app/train_app.py --action train --gpu l40s --config configs/vi2en_mmbert_prefix.json --smoke
 
-    # Run full training
-    uv run modal run --detach modal_app/train_app.py::train --config configs/vi2en_mmbert_prefix.json
+    # Run 10k pilot training on 1x H100
+    uv run modal run --detach modal_app/train_app.py --action train --gpu h100 --config configs/vi2en_mmbert_pilot_10k.json
+
+    # Run raw-audio evaluation on 1x H100
+    uv run modal run modal_app/train_app.py --action eval --gpu h100 --repo-id /vol/checkpoints/vi2en_mmbert_pilot_10k/checkpoint-10000 --limit 100
 """
 
 from __future__ import annotations
@@ -45,6 +48,37 @@ SMOKE_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/smoke"
 FULL_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/full"
 REMOTE_APP_DIR = "/app"
 L40S_HOURLY_USD = 1.99
+H100_HOURLY_USD = 4.29
+GPU_SPECS: dict[str, tuple[str, float]] = {
+    "l40s": ("L40S", L40S_HOURLY_USD),
+    "h100": ("H100", H100_HOURLY_USD),
+}
+
+
+def resolve_gpu_spec(gpu: str) -> tuple[str, float]:
+    """Resolve user GPU selector (``l40s`` or ``h100``) to ``(modal_gpu, hourly_usd)``."""
+    key = gpu.strip().lower()
+    if key not in GPU_SPECS:
+        raise ValueError(
+            f"Unsupported gpu='{gpu}'. Expected one of {sorted(GPU_SPECS)}."
+        )
+    return GPU_SPECS[key]
+
+
+def _detect_runtime_gpu_and_rate() -> tuple[str, float]:
+    """Detect active CUDA device name and hourly Modal USD rate."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return "CPU", 0.0
+    name = torch.cuda.get_device_name(0)
+    upper = name.upper()
+    if "H100" in upper:
+        return name, H100_HOURLY_USD
+    if "L40S" in upper:
+        return name, L40S_HOURLY_USD
+    return name, L40S_HOURLY_USD
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,7 +90,7 @@ hf_secret = modal.Secret.from_name(HF_SECRET_NAME)
 def _resolve_training_secrets() -> list[modal.Secret]:
     """Attach optional W&B secret only when explicitly enabled or present on Modal."""
     secrets: list[modal.Secret] = [hf_secret]
-    if os.getenv("DIFFSPEECH_DISABLE_WANDB", "0") == "1":
+    if "pytest" in sys.modules or os.getenv("DIFFSPEECH_DISABLE_WANDB", "0") == "1":
         return secrets
     if os.getenv("DIFFSPEECH_ENABLE_WANDB", "0") == "1":
         secrets.append(modal.Secret.from_name(WANDB_SECRET_NAME))
@@ -525,6 +559,178 @@ def fix_dataset_splits(
     return report
 
 
+def partition_files(files: list[str], chunk_size: int = 20) -> list[list[str]]:
+    """Partition ``files`` into contiguous chunks of at most ``chunk_size`` items.
+
+    Args:
+        files: Ordered list of file paths.
+        chunk_size: Maximum number of files per slice.
+
+    Returns:
+        List of non-empty file path slices.
+
+    Raises:
+        ValueError: If ``chunk_size <= 0``.
+    """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
+    return [files[i : i + chunk_size] for i in range(0, len(files), chunk_size)]
+
+
+@app.function(
+    image=image,
+    cpu=4,
+    memory=8192,
+    timeout=1800,
+    max_containers=10,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def stage_shard_slice(
+    repo_id: str,
+    dest_dir_str: str,
+    files: list[str],
+    force: bool = False,
+) -> dict[str, Any]:
+    """Download a disjoint slice of dataset files and commit them to the Volume.
+
+    Downloads into container-local ``/tmp`` first to avoid ``.cache`` lock contention
+    across parallel workers, then atomically copies each file into ``dest_dir_str``.
+    """
+    from huggingface_hub import snapshot_download
+
+    volume.reload()
+    dest_dir = Path(dest_dir_str)
+    resolved_token = os.getenv("HF_TOKEN")
+
+    missing_files: list[str] = []
+    skipped = 0
+    for rel_path in files:
+        target = dest_dir / rel_path
+        if not force and target.is_file() and target.stat().st_size > 0:
+            skipped += 1
+        else:
+            missing_files.append(rel_path)
+
+    if not missing_files:
+        return {"slice_files": len(files), "skipped": skipped, "downloaded": 0}
+
+    tmp_dir = Path(f"/tmp/stage_slice_{os.getpid()}")
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            local_dir=str(tmp_dir),
+            allow_patterns=missing_files,
+            token=resolved_token,
+            max_workers=4,
+        )
+        for rel_path in missing_files:
+            src = tmp_dir / rel_path
+            if not src.is_file():
+                raise FileNotFoundError(f"Downloaded file missing from temp dir: {src}")
+            dst = dest_dir / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = dst.with_suffix(f"{dst.suffix}.tmp")
+            shutil.copy2(src, tmp_dst)
+            os.replace(tmp_dst, dst)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    volume.commit()
+    print(
+        f"[stage_shard_slice] Committed {len(missing_files)} file(s) "
+        f"(skipped {skipped}) into {dest_dir}",
+        flush=True,
+    )
+    return {
+        "slice_files": len(files),
+        "skipped": skipped,
+        "downloaded": len(missing_files),
+    }
+
+
+def _stage_full_dataset_parallel(
+    *,
+    repo_id: str,
+    dest_dir: Path,
+    chunk_size: int = 20,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Fan out parallel shard downloads across CPU workers with per-slice commits."""
+    from huggingface_hub import list_repo_files
+
+    resolved_token = os.getenv("HF_TOKEN")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    repo_files = sorted(
+        f
+        for f in list_repo_files(
+            repo_id=repo_id, repo_type="dataset", token=resolved_token
+        )
+        if f == "metadata.json"
+        or (
+            f.endswith(".parquet")
+            and f.startswith(("data/train/", "data/dev/", "data/validation/"))
+        )
+    )
+    if not repo_files:
+        raise RuntimeError(f"No dataset files found in repo '{repo_id}'.")
+
+    to_download: list[str] = []
+    for rel_path in repo_files:
+        target = dest_dir / rel_path
+        if force or not (target.is_file() and target.stat().st_size > 0):
+            to_download.append(rel_path)
+
+    if to_download:
+        slices = partition_files(to_download, chunk_size=chunk_size)
+        print(
+            f"[stage_data] Fanning out {len(to_download)} missing file(s) across "
+            f"{len(slices)} worker slice(s) (chunk_size={chunk_size})...",
+            flush=True,
+        )
+        slice_results = list(
+            stage_shard_slice.map(
+                [repo_id] * len(slices),
+                [str(dest_dir)] * len(slices),
+                slices,
+                kwargs={"force": force},
+            )
+        )
+        downloaded = sum(r.get("downloaded", 0) for r in slice_results)
+        volume.reload()
+    else:
+        downloaded = 0
+
+    train_dir = dest_dir / "data" / "train"
+    val_dir = dest_dir / "data" / "validation"
+    dev_dir = dest_dir / "data" / "dev"
+    staged_train = sorted(train_dir.glob("*.parquet")) if train_dir.exists() else []
+    staged_val = sorted(val_dir.glob("*.parquet")) if val_dir.exists() else []
+    staged_dev = sorted(dev_dir.glob("*.parquet")) if dev_dir.exists() else []
+    if (
+        not (dest_dir / "metadata.json").is_file()
+        or len(staged_train) < 151
+        or len(staged_val) < 2
+        or len(staged_dev) < 151
+    ):
+        raise RuntimeError(
+            f"Incomplete parallel staging in {dest_dir}: "
+            f"train={len(staged_train)}, val={len(staged_val)}, dev={len(staged_dev)}"
+        )
+    return {
+        "repo_id": repo_id,
+        "dest_dir": str(dest_dir),
+        "train_shards": len(staged_train),
+        "val_shards": len(staged_val),
+        "dev_shards": len(staged_dev),
+        "downloaded_this_run": downloaded,
+        "cached": downloaded == 0,
+    }
+
+
 def _stage_dataset_dir(
     *,
     repo_id: str,
@@ -628,6 +834,7 @@ def stage_data(
     repo_id: str = DEFAULT_DATASET_REPO_ID,
     subset: str = "full",
     smoke_train_shards: int = 4,
+    chunk_size: int = 20,
     force: bool = False,
 ) -> dict[str, Any]:
     """Stage dataset Parquet shards onto the Modal Volume for zero-stall training.
@@ -636,6 +843,7 @@ def stage_data(
         repo_id: Source Hugging Face dataset repository ID.
         subset: Which subset(s) to stage: ``"smoke"``, ``"full"``, or ``"all"``.
         smoke_train_shards: Number of train shards to stage into ``/vol/data/smoke``.
+        chunk_size: Number of files downloaded per parallel worker for ``full``.
         force: Re-download even if shards are already present on the Volume.
     """
     volume.reload()
@@ -649,11 +857,10 @@ def stage_data(
             force=force,
         )
     if subset in {"full", "all"}:
-        results["full"] = _stage_dataset_dir(
+        results["full"] = _stage_full_dataset_parallel(
             repo_id=repo_id,
             dest_dir=Path(FULL_DATA_DIR),
-            train_shard_limit=None,
-            include_dev=True,
+            chunk_size=chunk_size,
             force=force,
         )
     if not results:
@@ -662,6 +869,120 @@ def stage_data(
         )
     print(f"[stage_data] Complete: {json.dumps(results, indent=2)}", flush=True)
     return results
+
+
+@app.function(
+    image=image,
+    cpu=4,
+    memory=8192,
+    timeout=600,
+    max_containers=10,
+    volumes={VOLUME_MOUNT_PATH: volume},
+)
+def _audit_shard_slice(shard_paths: list[str]) -> dict[str, Any]:
+    """Audit a slice of Parquet shards for NaN/Inf/extreme/empty embeddings."""
+    import numpy as np
+    import pyarrow.parquet as pq
+
+    volume.reload()
+    bad_rows: list[dict[str, Any]] = []
+    max_abs_overall = 0.0
+    min_audio_len = 10**9
+    max_audio_len = 0
+    total_rows = 0
+
+    for p_str in shard_paths:
+        path = Path(p_str)
+        table = pq.read_table(
+            path, columns=["id", "embedding_bytes", "shape", "en_input_ids"]
+        )
+        embs = table["embedding_bytes"].to_pylist()
+        shapes = table["shape"].to_pylist()
+        en_ids_col = table["en_input_ids"].to_pylist()
+        ids_col = table["id"].to_pylist()
+        total_rows += len(embs)
+
+        # Fast whole-shard scan in C before inspecting individual rows.
+        joined = b"".join(embs)
+        flat = np.frombuffer(joined, dtype=np.float16)
+        shard_has_nan = bool(np.isnan(flat).any()) if flat.size else False
+        shard_has_inf = bool(np.isinf(flat).any()) if flat.size else False
+        shard_max_abs = float(np.max(np.abs(flat))) if flat.size else 0.0
+        max_abs_overall = max(max_abs_overall, shard_max_abs)
+
+        for shp in shapes:
+            t_len = int(shp[0]) if shp else 0
+            min_audio_len = min(min_audio_len, t_len)
+            max_audio_len = max(max_audio_len, t_len)
+
+        if shard_has_nan or shard_has_inf or shard_max_abs > 500.0:
+            for idx, (eb, shp, en_ids, row_id) in enumerate(
+                zip(embs, shapes, en_ids_col, ids_col)
+            ):
+                arr = np.frombuffer(eb, dtype=np.float16)
+                if arr.size == 0 or not en_ids:
+                    bad_rows.append(
+                        {"shard": path.name, "idx": idx, "id": row_id, "issue": "empty"}
+                    )
+                    continue
+                h_nan = bool(np.isnan(arr).any())
+                h_inf = bool(np.isinf(arr).any())
+                m_abs = float(np.max(np.abs(arr)))
+                if h_nan or h_inf or m_abs > 500.0:
+                    bad_rows.append(
+                        {
+                            "shard": path.name,
+                            "idx": idx,
+                            "id": row_id,
+                            "has_nan": h_nan,
+                            "has_inf": h_inf,
+                            "max_abs": m_abs,
+                            "audio_len": int(shp[0]) if shp else 0,
+                        }
+                    )
+    return {
+        "shards": len(shard_paths),
+        "total_rows": total_rows,
+        "min_audio_len": min_audio_len,
+        "max_audio_len": max_audio_len,
+        "max_abs_overall": max_abs_overall,
+        "bad_rows": bad_rows,
+    }
+
+
+@app.function(
+    image=image,
+    cpu=2,
+    memory=4096,
+    timeout=600,
+    volumes={VOLUME_MOUNT_PATH: volume},
+)
+def audit_staged_data(data_dir: str = FULL_DATA_DIR) -> dict[str, Any]:
+    """Scan staged Parquet shards on Modal Volume in parallel for NaN/Inf/extreme/empty rows."""
+    volume.reload()
+    root = Path(data_dir)
+    shard_paths = [
+        str(p)
+        for p in (
+            sorted((root / "data" / "train").glob("*.parquet"))
+            + sorted((root / "data" / "validation").glob("*.parquet"))
+        )
+    ]
+    slices = partition_files(shard_paths, chunk_size=16)
+    results = list(_audit_shard_slice.map(slices))
+    bad_rows = [r for res in results for r in res["bad_rows"]]
+    report = {
+        "data_dir": data_dir,
+        "shards_scanned": sum(r["shards"] for r in results),
+        "total_rows": sum(r["total_rows"] for r in results),
+        "min_audio_len": min((r["min_audio_len"] for r in results), default=0),
+        "max_audio_len": max((r["max_audio_len"] for r in results), default=0),
+        "max_abs_overall": max((r["max_abs_overall"] for r in results), default=0.0),
+        "bad_row_count": len(bad_rows),
+        "bad_rows_sample": bad_rows[:50],
+    }
+    print(json.dumps(report, indent=2), flush=True)
+    return report
 
 
 def _sample_gpu_utilization(handle) -> float | None:
@@ -683,6 +1004,9 @@ def _run_benchmark_setting(
     model_args,
     data_args,
     batch_size: int,
+    grad_accum: int = 1,
+    audio_pad_multiple: int = 1,
+    text_pad_multiple: int = 1,
     use_bf16: bool,
     use_tf32: bool,
     use_fused_adamw: bool,
@@ -693,10 +1017,11 @@ def _run_benchmark_setting(
     persistent_workers: bool,
     use_compile: bool,
     gradient_checkpointing: bool = False,
+    normalize_diffusion_loss: bool = True,
     warmup_steps: int = 8,
     measure_steps: int = 16,
 ) -> dict[str, Any]:
-    """Benchmark one training optimization setting on 1x L40S and return metrics."""
+    """Benchmark one training optimization setting on the active GPU and return metrics."""
     import copy
 
     import torch
@@ -717,6 +1042,7 @@ def _run_benchmark_setting(
     except Exception:  # noqa: BLE001
         nvml_handle = None
 
+    _, hourly_usd = _detect_runtime_gpu_and_rate()
     _configure_cuda_math(enable_tf32=use_tf32)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
@@ -725,13 +1051,16 @@ def _run_benchmark_setting(
     local_data_args.streaming_length_grouping = group_by_length
     local_data_args.length_group_batch_size = batch_size
     local_data_args.length_group_pool_batches = 16
+    local_data_args.audio_pad_multiple = int(audio_pad_multiple)
+    local_data_args.text_pad_multiple = int(text_pad_multiple)
     local_data_args.max_dataset_samples = (
-        warmup_steps + measure_steps + 4
-    ) * batch_size
+        (warmup_steps + measure_steps + 4) * batch_size * max(1, grad_accum)
+    )
 
     local_model_args = copy.deepcopy(model_args)
     local_model_args.dataset_type = local_data_args.dataset_type
     local_model_args.audio_encoder_name = local_data_args.audio_encoder_name
+    local_model_args.train_length = False
 
     model, tokenizer = load_model_tokenizer(local_model_args, do_train=True)
     device = torch.device("cuda")
@@ -772,7 +1101,7 @@ def _run_benchmark_setting(
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
         trainable_params,
-        lr=1e-4,
+        lr=2e-4,
         betas=(0.9, 0.98),
         weight_decay=0.01,
         fused=use_fused_adamw,
@@ -781,6 +1110,8 @@ def _run_benchmark_setting(
     train_args = DiscreteDiffusionTrainingArguments(
         output_dir="/tmp/bench_out",
         per_device_train_batch_size=batch_size,
+        gradient_accumulation_steps=grad_accum,
+        normalize_diffusion_loss=normalize_diffusion_loss,
         bf16=use_bf16,
         report_to="none",
         max_steps=warmup_steps + measure_steps,
@@ -819,11 +1150,13 @@ def _run_benchmark_setting(
     gpu_utils: list[float] = []
 
     iterator = iter(dataloader)
-    for step_idx in range(warmup_steps + measure_steps):
+
+    def _next_prepared(dl):
+        nonlocal iterator
         try:
             batch = next(iterator)
         except StopIteration:
-            iterator = iter(dataloader)
+            iterator = iter(dl)
             batch = next(iterator)
 
         prepared = {}
@@ -841,14 +1174,32 @@ def _run_benchmark_setting(
                 }
             else:
                 prepared[k] = v
+        return prepared
 
+    for step_idx in range(warmup_steps + measure_steps):
+        prepared_micros = [
+            _next_prepared(dataloader) for _ in range(max(1, grad_accum))
+        ]
         torch.cuda.synchronize()
         t0 = time.perf_counter()
 
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            loss = trainer.compute_loss(model, prepared)
-        loss.backward()
+        step_nsent = 0
+        step_ntok = 0
+        step_naudio = 0
+        for prepared in prepared_micros:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                loss = trainer.compute_loss(model, prepared)
+                if grad_accum > 1:
+                    loss = loss / float(grad_accum)
+            loss.backward()
+            step_nsent += int(prepared["nsentences"])
+            step_ntok += int(prepared["ntokens"])
+            step_naudio += (
+                int(prepared["net_input"]["precomputed_audio_mask"].sum().item())
+                if "precomputed_audio_mask" in prepared["net_input"]
+                else 0
+            )
         optimizer.step()
 
         torch.cuda.synchronize()
@@ -856,16 +1207,9 @@ def _run_benchmark_setting(
 
         if step_idx >= warmup_steps:
             step_times.append(dt)
-            nsent = int(prepared["nsentences"])
-            ntok = int(prepared["ntokens"])
-            naudio = (
-                int(prepared["net_input"]["precomputed_audio_mask"].sum().item())
-                if "precomputed_audio_mask" in prepared["net_input"]
-                else 0
-            )
-            total_samples += nsent
-            total_target_tokens += ntok
-            total_combined_tokens += ntok + naudio
+            total_samples += step_nsent
+            total_target_tokens += step_ntok
+            total_combined_tokens += step_ntok + step_naudio
             util = _sample_gpu_utilization(nvml_handle)
             if util is not None:
                 gpu_utils.append(util)
@@ -881,10 +1225,16 @@ def _run_benchmark_setting(
         if use_compile
         else 0
     )
+    est_10k_usd = (mean_step_s * 10000.0 / 3600.0) * hourly_usd
+    est_100k_usd = est_10k_usd * 10.0
 
     result = {
         "name": name,
         "batch_size": batch_size,
+        "grad_accum": grad_accum,
+        "effective_batch": batch_size * grad_accum,
+        "audio_pad_multiple": audio_pad_multiple,
+        "text_pad_multiple": text_pad_multiple,
         "attn_backend": attn_backend,
         "bf16": use_bf16,
         "tf32": use_tf32,
@@ -897,6 +1247,7 @@ def _run_benchmark_setting(
         "torch_compile": use_compile,
         "gradient_checkpointing": gradient_checkpointing,
         "step_time_ms": round(mean_step_s * 1000.0, 2),
+        "step_time_s": round(mean_step_s, 4),
         "samples_per_sec": round(total_samples / max(1e-6, total_measure_s), 2),
         "target_tokens_per_sec": round(
             total_target_tokens / max(1e-6, total_measure_s), 1
@@ -909,10 +1260,304 @@ def _run_benchmark_setting(
             round(sum(gpu_utils) / len(gpu_utils), 1) if gpu_utils else None
         ),
         "dynamo_frames": recompiles,
+        "est_10k_usd": round(est_10k_usd, 2),
+        "est_100k_usd": round(est_100k_usd, 2),
     }
     del model, optimizer, trainer, dataloader
     torch.cuda.empty_cache()
     return result
+
+
+def _run_eval_benchmark(
+    *,
+    model_args,
+    data_args,
+    eval_batch_size: int,
+    val_samples: int = 200,
+    use_compile: bool = True,
+) -> dict[str, Any]:
+    """Benchmark validation evaluation throughput at ``eval_batch_size`` on active GPU."""
+    import copy
+
+    import torch
+
+    from data.dd_data import load_data
+    from dd_generator import (
+        DiscreteDiffusionGenerator,
+        DiscreteDiffusionGeneratorArguments,
+        MergeBLEU,
+    )
+    from trainer.dd_trainer import (
+        DiscreteDiffusionTrainer,
+        DiscreteDiffusionTrainingArguments,
+    )
+    from utils import load_model_tokenizer
+
+    _configure_cuda_math(enable_tf32=True)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    local_data_args = copy.deepcopy(data_args)
+    local_data_args.val_streaming_size = val_samples
+    local_model_args = copy.deepcopy(model_args)
+    local_model_args.dataset_type = local_data_args.dataset_type
+    local_model_args.audio_encoder_name = local_data_args.audio_encoder_name
+    local_model_args.train_length = False
+
+    model, tokenizer = load_model_tokenizer(local_model_args, do_train=False)
+    model = model.to(torch.device("cuda")).to(torch.bfloat16)
+    if use_compile and getattr(model, "backbone_adapter", None) is not None:
+        torch._dynamo.reset()
+        torch._dynamo.config.capture_scalar_outputs = True
+        model.backbone_adapter.compile_backbone(dynamic=True)
+
+    (_, valid_set, _), collator = load_data(
+        local_data_args,
+        local_model_args,
+        tokenizer,
+        train=False,
+        valid=True,
+        test=False,
+    )
+    train_args = DiscreteDiffusionTrainingArguments(
+        output_dir="/tmp/bench_eval_out",
+        per_device_eval_batch_size=eval_batch_size,
+        bf16=True,
+        bf16_full_eval=True,
+        dataloader_num_workers=2,
+        dataloader_pin_memory=True,
+        remove_unused_columns=False,
+        eval_metric="bleu",
+        eval_metrics=["bleu"],
+        report_to="none",
+    )
+    gen = DiscreteDiffusionGenerator(
+        DiscreteDiffusionGeneratorArguments(oracle_length=True), tokenizer=tokenizer
+    )
+    trainer = DiscreteDiffusionTrainer(
+        model=model,
+        args=train_args,
+        eval_dataset=valid_set,
+        generator=gen,
+        data_collator=collator,
+        tokenizer=tokenizer,
+        compute_metrics=MergeBLEU(),
+    )
+    t0 = time.perf_counter()
+    metrics = trainer.evaluate()
+    dt = time.perf_counter() - t0
+    peak_mem_gb = torch.cuda.max_memory_allocated() / (1024**3)
+    del model, trainer
+    torch.cuda.empty_cache()
+    return {
+        "eval_batch_size": eval_batch_size,
+        "val_samples": val_samples,
+        "use_compile": use_compile,
+        "eval_runtime_s": round(dt, 2),
+        "samples_per_sec": round(val_samples / max(1e-6, dt), 2),
+        "peak_vram_gb": round(peak_mem_gb, 2),
+        "metrics": metrics,
+    }
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    timeout=3600,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def benchmark(
+    config: str = "configs/vi2en_mmbert_prefix.json",
+    mode: str = "sweep",
+    warmup_steps: int = 16,
+    measure_steps: int = 16,
+    effective_batch_size: int = 256,
+) -> dict[str, Any]:
+    """Run GPU optimization sweep (batch size, padding multiples, eval batch size) on ``/vol/data/smoke``."""
+    _ensure_remote_sys_path()
+    volume.reload()
+
+    import torch
+    import transformers
+
+    from data.dd_data import DiscreteDiffusionDataArguments
+    from model.dd_model import DiscreteDiffusionModelArguments
+
+    config_path = _resolve_config_path(config)
+    parser = transformers.HfArgumentParser(
+        (DiscreteDiffusionDataArguments, DiscreteDiffusionModelArguments)
+    )
+    data_args, model_args = parser.parse_json_file(
+        json_file=config_path, allow_extra_keys=True
+    )
+    data_args.cache_dir = f"{VOLUME_MOUNT_PATH}/hf_cache"
+    model_args.cache_dir = f"{VOLUME_MOUNT_PATH}/hf_cache"
+
+    repo_id = getattr(data_args, "streaming_repo_id", None) or DEFAULT_DATASET_REPO_ID
+    smoke_stage = _stage_dataset_dir(
+        repo_id=repo_id,
+        dest_dir=Path(SMOKE_DATA_DIR),
+        train_shard_limit=4,
+        include_dev=False,
+    )
+    data_args.precomputed_data_dir = SMOKE_DATA_DIR
+
+    gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
+    gpu_slug = "h100" if "H100" in gpu_name.upper() else "l40s"
+    print(
+        f"[benchmark] GPU={gpu_name} (${hourly_usd:.2f}/hr), "
+        f"VRAM={torch.cuda.get_device_properties(0).total_memory / (1024**3):.1f} GB, "
+        f"mode={mode}, smoke={json.dumps(smoke_stage)}",
+        flush=True,
+    )
+
+    if mode == "ablation":
+        return benchmark_l40s.local(
+            config=config, warmup_steps=warmup_steps, measure_steps=measure_steps
+        )
+
+    batch_sweep: list[dict[str, Any]] = []
+    for bs in (64, 128, 256):
+        grad_accum = max(1, effective_batch_size // bs)
+        name = f"bs_{bs}_ga_{grad_accum}_pad_32_16"
+        print(f"[benchmark] Running {name}...", flush=True)
+        try:
+            res = _run_benchmark_setting(
+                name=name,
+                model_args=model_args,
+                data_args=data_args,
+                batch_size=bs,
+                grad_accum=grad_accum,
+                audio_pad_multiple=32,
+                text_pad_multiple=16,
+                use_bf16=True,
+                use_tf32=True,
+                use_fused_adamw=True,
+                group_by_length=True,
+                num_workers=4,
+                pin_memory=True,
+                prefetch_factor=4,
+                persistent_workers=True,
+                use_compile=True,
+                warmup_steps=warmup_steps,
+                measure_steps=measure_steps,
+            )
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            res = {
+                "name": name,
+                "batch_size": bs,
+                "grad_accum": grad_accum,
+                "oom": True,
+            }
+        except Exception as exc:  # noqa: BLE001
+            res = {
+                "name": name,
+                "batch_size": bs,
+                "grad_accum": grad_accum,
+                "error": repr(exc),
+            }
+        batch_sweep.append(res)
+        print(f"[benchmark] {name}: {json.dumps(res)}", flush=True)
+
+    valid_bs = [r for r in batch_sweep if "step_time_ms" in r]
+    if not valid_bs:
+        raise RuntimeError(f"All batch sizes failed in benchmark: {batch_sweep}")
+    fastest_bs_run = min(valid_bs, key=lambda r: r["step_time_ms"])
+    best_bs = int(fastest_bs_run["batch_size"])
+    best_ga = int(fastest_bs_run["grad_accum"])
+
+    pad_sweep: list[dict[str, Any]] = [
+        {**fastest_bs_run, "name": f"pad_32_16_bs_{best_bs}_compile"}
+    ]
+    for audio_pad, text_pad, use_compile in (
+        (8, 8, True),
+        (1, 1, True),
+        (1, 1, False),
+    ):
+        tag = "compile" if use_compile else "nocompile"
+        name = f"pad_{audio_pad}_{text_pad}_bs_{best_bs}_{tag}"
+        print(f"[benchmark] Running {name}...", flush=True)
+        try:
+            res = _run_benchmark_setting(
+                name=name,
+                model_args=model_args,
+                data_args=data_args,
+                batch_size=best_bs,
+                grad_accum=best_ga,
+                audio_pad_multiple=audio_pad,
+                text_pad_multiple=text_pad,
+                use_bf16=True,
+                use_tf32=True,
+                use_fused_adamw=True,
+                group_by_length=True,
+                num_workers=4,
+                pin_memory=True,
+                prefetch_factor=4,
+                persistent_workers=True,
+                use_compile=use_compile,
+                warmup_steps=warmup_steps,
+                measure_steps=measure_steps,
+            )
+        except Exception as exc:  # noqa: BLE001
+            res = {
+                "name": name,
+                "batch_size": best_bs,
+                "audio_pad_multiple": audio_pad,
+                "text_pad_multiple": text_pad,
+                "use_compile": use_compile,
+                "error": repr(exc),
+            }
+        pad_sweep.append(res)
+        print(f"[benchmark] {name}: {json.dumps(res)}", flush=True)
+
+    valid_pad = [r for r in pad_sweep if "step_time_ms" in r]
+    winning_train = min(valid_pad, key=lambda r: r["step_time_ms"])
+
+    eval_sweep: list[dict[str, Any]] = []
+    for eval_bs in (64, 128):
+        print(f"[benchmark] Running eval_bs={eval_bs}...", flush=True)
+        try:
+            eres = _run_eval_benchmark(
+                model_args=model_args,
+                data_args=data_args,
+                eval_batch_size=eval_bs,
+                val_samples=200,
+                use_compile=True,
+            )
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            eres = {"eval_batch_size": eval_bs, "oom": True}
+        except Exception as exc:  # noqa: BLE001
+            eres = {"eval_batch_size": eval_bs, "error": repr(exc)}
+        eval_sweep.append(eres)
+        print(f"[benchmark] eval_bs={eval_bs}: {json.dumps(eres)}", flush=True)
+
+    payload = {
+        "gpu": gpu_name,
+        "hourly_usd": hourly_usd,
+        "effective_batch_size": effective_batch_size,
+        "batch_size_sweep": batch_sweep,
+        "pad_multiple_sweep": pad_sweep,
+        "eval_batch_sweep": eval_sweep,
+        "winning_setting": {
+            "batch_size": int(winning_train["batch_size"]),
+            "grad_accum": int(winning_train["grad_accum"]),
+            "audio_pad_multiple": int(winning_train["audio_pad_multiple"]),
+            "text_pad_multiple": int(winning_train["text_pad_multiple"]),
+            "step_time_ms": winning_train["step_time_ms"],
+            "samples_per_sec": winning_train["samples_per_sec"],
+            "combined_tokens_per_sec": winning_train["combined_tokens_per_sec"],
+            "peak_vram_gb": winning_train["peak_vram_gb"],
+            "est_10k_usd": winning_train["est_10k_usd"],
+        },
+    }
+    out_path = Path(f"{VOLUME_MOUNT_PATH}/logs/gpu_sweep_{gpu_slug}.json")
+    _write_json_atomic(out_path, payload)
+    volume.commit()
+    print(f"[benchmark] Saved {out_path}:\n{json.dumps(payload, indent=2)}", flush=True)
+    return payload
 
 
 @app.function(
@@ -1141,12 +1786,23 @@ def train(
     resume: bool = True,
     max_steps: int | None = None,
     stop_after_steps: int | None = None,
+    resume_from_checkpoint: str | None = None,
     per_device_train_batch_size: int | None = None,
+    per_device_eval_batch_size: int | None = None,
     gradient_accumulation_steps: int | None = None,
+    learning_rate: float | None = None,
+    audio_lr_multiplier: float | None = None,
+    audio_pad_multiple: int | None = None,
+    text_pad_multiple: int | None = None,
+    eval_steps: int | None = None,
+    val_samples: int | None = None,
+    run_name: str | None = None,
     use_torch_compile: bool = True,
     push_best: bool | None = None,
+    max_runtime_hours: float | None = None,
+    min_bleu_at_4k: float | None = None,
 ) -> dict[str, Any]:
-    """Train or smoke-test the vi2en mmBERT diffusion model on 1x L40S.
+    """Train or smoke-test the vi2en mmBERT diffusion model on 1x GPU (L40S or H100).
 
     Args:
         config: Path to the training JSON config file.
@@ -1155,12 +1811,23 @@ def train(
         max_steps: Optional override for total optimizer steps.
         stop_after_steps: Optional early-stop step count (keeps full LR schedule
             for testing checkpoint save and resume).
-        per_device_train_batch_size: Optional batch size override.
+        resume_from_checkpoint: Explicit checkpoint path to resume from.
+        per_device_train_batch_size: Optional train batch size override.
+        per_device_eval_batch_size: Optional eval batch size override.
         gradient_accumulation_steps: Optional gradient accumulation override.
+        learning_rate: Optional base learning rate override.
+        audio_lr_multiplier: Optional audio-bridge LR multiplier override.
+        audio_pad_multiple: Optional collator audio frame padding multiple override.
+        text_pad_multiple: Optional collator text sequence padding multiple override.
+        eval_steps: Optional override for evaluation interval in steps.
+        val_samples: Optional override for ``val_streaming_size``.
+        run_name: Optional override for run base name (checkpoint/log directory).
         use_torch_compile: Whether to apply ``torch.compile`` to the ModernBERT
             backbone (enable only when verified >=10% faster without recompile storms).
         push_best: Whether to push the best checkpoint to HF Hub after training.
             Defaults to True for full runs and False for smoke runs.
+        max_runtime_hours: Optional runtime guardrail in hours before stopping early.
+        min_bleu_at_4k: Optional minimum ``eval_bleu`` guardrail at step >= 4000.
 
     Returns:
         Summary dictionary with loss history, evaluation metrics, Volume log
@@ -1206,9 +1873,12 @@ def train(
         json_file=config_path, allow_extra_keys=True
     )
 
-    run_base_name = getattr(train_args, "run_name", None) or Path(config_path).stem
-    run_suffix = "_smoke" if smoke else ""
+    run_base_name = (
+        run_name or getattr(train_args, "run_name", None) or Path(config_path).stem
+    )
+    run_suffix = "_smoke" if smoke and not run_base_name.endswith("_smoke") else ""
     run_id = f"{run_base_name}{run_suffix}"
+    train_args.run_name = run_id
 
     ckpt_root = Path(f"{VOLUME_MOUNT_PATH}/checkpoints/{run_id}")
     log_root = Path(f"{VOLUME_MOUNT_PATH}/logs/{run_id}")
@@ -1235,8 +1905,18 @@ def train(
 
     if per_device_train_batch_size is not None:
         train_args.per_device_train_batch_size = int(per_device_train_batch_size)
+    if per_device_eval_batch_size is not None:
+        train_args.per_device_eval_batch_size = int(per_device_eval_batch_size)
     if gradient_accumulation_steps is not None:
         train_args.gradient_accumulation_steps = int(gradient_accumulation_steps)
+    if learning_rate is not None:
+        train_args.learning_rate = float(learning_rate)
+    if audio_lr_multiplier is not None:
+        train_args.audio_lr_multiplier = float(audio_lr_multiplier)
+    if audio_pad_multiple is not None:
+        data_args.audio_pad_multiple = int(audio_pad_multiple)
+    if text_pad_multiple is not None:
+        data_args.text_pad_multiple = int(text_pad_multiple)
 
     repo_id = getattr(data_args, "streaming_repo_id", None) or DEFAULT_DATASET_REPO_ID
     if smoke:
@@ -1244,7 +1924,11 @@ def train(
         train_args.save_strategy = "steps"
         train_args.save_steps = 250
         train_args.logging_steps = 25
-        train_args.eval_strategy = "no"
+        if eval_steps is not None:
+            train_args.eval_strategy = "steps"
+            train_args.eval_steps = int(eval_steps)
+        else:
+            train_args.eval_strategy = "no"
         train_args.do_eval = True
         train_args.load_best_model_at_end = False
         smoke_stage = _stage_dataset_dir(
@@ -1256,17 +1940,25 @@ def train(
         print(f"[{run_id}] Smoke data staged: {json.dumps(smoke_stage)}", flush=True)
         data_args.precomputed_data_dir = SMOKE_DATA_DIR
         data_args.max_dataset_samples = None
-        data_args.val_streaming_size = 200
+        data_args.val_streaming_size = (
+            int(val_samples) if val_samples is not None else 200
+        )
         gen_args.oracle_length = True
     else:
         if max_steps is not None:
             train_args.max_steps = int(max_steps)
-        if not getattr(data_args, "precomputed_data_dir", ""):
-            full_stage = _stage_dataset_dir(
+        if eval_steps is not None:
+            train_args.eval_steps = int(eval_steps)
+        if val_samples is not None:
+            data_args.val_streaming_size = int(val_samples)
+        configured_dir = getattr(data_args, "precomputed_data_dir", "")
+        if not configured_dir or (
+            configured_dir == FULL_DATA_DIR
+            and not (Path(FULL_DATA_DIR) / "metadata.json").is_file()
+        ):
+            full_stage = _stage_full_dataset_parallel(
                 repo_id=repo_id,
                 dest_dir=Path(FULL_DATA_DIR),
-                train_shard_limit=None,
-                include_dev=True,
             )
             print(f"[{run_id}] Full data staged: {json.dumps(full_stage)}", flush=True)
             data_args.precomputed_data_dir = FULL_DATA_DIR
@@ -1281,7 +1973,20 @@ def train(
 
     model_args.dataset_type = data_args.dataset_type
     model_args.audio_encoder_name = data_args.audio_encoder_name
+    model_args.train_length = bool(getattr(train_args, "train_length", False))
     model, tokenizer = load_model_tokenizer(model_args, do_train=True)
+
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    audio_encoder_loaded = getattr(model, "audio_encoder", None) is not None
+    print(
+        f"[{run_id}] Model ready: total_params={total_params:,}, "
+        f"trainable_params={trainable_params:,}, "
+        f"audio_encoder_loaded={audio_encoder_loaded}, "
+        f"load_audio_encoder={getattr(model_args, 'load_audio_encoder', True)}, "
+        f"skip_legacy_length_head={getattr(model_args, 'skip_legacy_length_head', False)}",
+        flush=True,
+    )
 
     if use_torch_compile and getattr(model, "backbone_adapter", None) is not None:
         torch._dynamo.config.capture_scalar_outputs = True
@@ -1319,15 +2024,27 @@ def train(
             loss_history.append(entry)
             _append_jsonl(metrics_jsonl, entry)
             print(f"[{run_id}] {json.dumps(entry)}", flush=True)
-            if "loss" in logs and not torch.isfinite(torch.tensor(float(logs["loss"]))):
-                raise RuntimeError(
-                    f"Non-finite loss detected at step {state.global_step}"
-                )
+            import math
+
+            for key in ("loss", "grad_norm", "eval_loss"):
+                if key in logs and not math.isfinite(float(logs[key])):
+                    raise RuntimeError(
+                        f"Non-finite {key}={logs[key]} detected at step {state.global_step}"
+                    )
 
         def on_step_end(self, args, state, control, **_kwargs):
             if stop_after_steps is not None and state.global_step >= stop_after_steps:
                 control.should_save = True
                 control.should_training_stop = True
+            if max_runtime_hours is not None:
+                elapsed_hours = (time.monotonic() - t_start) / 3600.0
+                if elapsed_hours >= float(max_runtime_hours):
+                    print(
+                        f"[{run_id}] Runtime guardrail reached ({elapsed_hours:.2f}h >= {max_runtime_hours:.2f}h) at step {state.global_step}; saving and stopping.",
+                        flush=True,
+                    )
+                    control.should_save = True
+                    control.should_training_stop = True
 
         def on_save(self, args, state, control, **_kwargs):
             print(
@@ -1341,6 +2058,17 @@ def train(
                 _append_jsonl(
                     metrics_jsonl, {"step": int(state.global_step), **metrics}
                 )
+                if (
+                    min_bleu_at_4k is not None
+                    and int(state.global_step) >= 4000
+                    and float(metrics.get("eval_bleu", 0.0)) < float(min_bleu_at_4k)
+                ):
+                    print(
+                        f"[{run_id}] Quality guardrail triggered at step {state.global_step}: eval_bleu={metrics.get('eval_bleu')} < {min_bleu_at_4k}; stopping.",
+                        flush=True,
+                    )
+                    control.should_save = True
+                    control.should_training_stop = True
             volume.commit()
 
     trainer = DiscreteDiffusionTrainer(
@@ -1350,6 +2078,7 @@ def train(
         eval_dataset=valid_set,
         generator=generator,
         data_collator=collator,
+        tokenizer=tokenizer,
         compute_metrics=metric,
         callbacks=[_VolumePersistenceCallback()],
     )
@@ -1366,7 +2095,12 @@ def train(
     )
 
     resume_ckpt = None
-    if resume and ckpt_root.exists():
+    if resume_from_checkpoint:
+        resume_ckpt = resume_from_checkpoint
+        print(
+            f"[{run_id}] Resuming from explicit checkpoint: {resume_ckpt}", flush=True
+        )
+    elif resume and ckpt_root.exists():
         resume_ckpt = get_last_checkpoint(str(ckpt_root))
         if resume_ckpt:
             print(f"[{run_id}] Resuming from checkpoint: {resume_ckpt}", flush=True)
@@ -1390,13 +2124,29 @@ def train(
             stop_after_steps is None or final_step >= train_args.max_steps
         )
         if run_final_eval and valid_set is not None:
-            print(
-                f"[{run_id}] Running final evaluation at step {final_step} "
-                f"(oracle_length={gen_args.oracle_length})...",
-                flush=True,
+            existing_eval = next(
+                (
+                    entry
+                    for entry in reversed(loss_history)
+                    if entry.get("step") == final_step and "eval_bleu" in entry
+                ),
+                None,
             )
-            eval_metrics = trainer.evaluate()
-            _write_json_atomic(log_root / "eval_results.json", eval_metrics)
+            if smoke and existing_eval is not None:
+                eval_metrics = {
+                    k: v
+                    for k, v in existing_eval.items()
+                    if k not in ("step", "elapsed_s")
+                }
+                _write_json_atomic(log_root / "eval_results.json", eval_metrics)
+            else:
+                print(
+                    f"[{run_id}] Running final evaluation at step {final_step} "
+                    f"(oracle_length={gen_args.oracle_length})...",
+                    flush=True,
+                )
+                eval_metrics = trainer.evaluate()
+                _write_json_atomic(log_root / "eval_results.json", eval_metrics)
     finally:
         if moonshine_hook is not None:
             moonshine_hook.remove()
@@ -1417,15 +2167,34 @@ def train(
             repo_type="model",
             token=os.getenv("HF_TOKEN"),
         )
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=os.getenv("HF_TOKEN"))
+        for root_file in ("config.json", "pytorch_model.bin", "model.safetensors"):
+            candidate = Path(best_ckpt) / root_file
+            if candidate.is_file():
+                api.upload_file(
+                    path_or_fileobj=str(candidate),
+                    path_in_repo=root_file,
+                    repo_id=hub_model_id,
+                    repo_type="model",
+                    commit_message=f"Upload best {root_file} to repository root",
+                )
         pushed_repo = hub_model_id
 
+    gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
     elapsed_sec = time.monotonic() - t_start
-    est_cost_usd = (elapsed_sec / 3600.0) * L40S_HOURLY_USD
+    est_cost_usd = (elapsed_sec / 3600.0) * hourly_usd
     summary = {
         "run_id": run_id,
+        "gpu": gpu_name,
+        "hourly_usd": hourly_usd,
         "smoke": smoke,
         "report_to": report_to,
         "resumed_from": resume_ckpt,
+        "total_params": total_params,
+        "trainable_params": trainable_params,
+        "audio_encoder_loaded": audio_encoder_loaded,
         "final_step": int(trainer.state.global_step),
         "train_loss": float(train_result.training_loss),
         "loss_history": loss_history,
@@ -1435,9 +2204,217 @@ def train(
         "metrics_log_path": f"{VOLUME_NAME}:{metrics_jsonl}",
         "eval_log_path": f"{VOLUME_NAME}:{log_root / 'eval_results.json'}",
         "elapsed_seconds": round(elapsed_sec, 2),
-        "estimated_l40s_cost_usd": round(est_cost_usd, 4),
+        "estimated_cost_usd": round(est_cost_usd, 4),
     }
     _write_json_atomic(log_root / "run_summary.json", summary)
     volume.commit()
     print(f"[{run_id}] Run summary:\n{json.dumps(summary, indent=2)}", flush=True)
     return summary
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    timeout=3600,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def eval_checkpoint(
+    repo_id: str,
+    output_json: str = f"{VOLUME_MOUNT_PATH}/logs/eval_vi2en.json",
+    dataset_id: str = "aiai-laboratory/vietspeech-validation-translated",
+    split: str = "validation",
+    limit: int = 100,
+    batch_size: int = 64,
+    iterations: int = 10,
+    strategy: str = "reparam-uncond-deterministic-cosine",
+    length_mode: str = "oracle",
+    length_beam: int = 1,
+    max_length: int = 64,
+    seed: int = 42,
+    warmup_batches: int = 1,
+) -> dict[str, Any]:
+    """Run ``scripts/model-manager/eval_vi2en.py`` on 1x L40S and persist JSON to Volume."""
+    _ensure_remote_sys_path()
+    volume.reload()
+    t_start = time.monotonic()
+
+    from datasets import load_dataset
+    from transformers import Wav2Vec2FeatureExtractor
+
+    eval_mod = _load_script_module("scripts/model-manager/eval_vi2en.py", "eval_vi2en")
+    eval_mod.set_seed(seed)
+
+    model, tokenizer, config, is_pruned = eval_mod.load_model_and_tokenizer(
+        repo_id, "cuda"
+    )
+    fmt_label = "pruned/mmBERT" if is_pruned else "legacy/v1"
+    audio_encoder_name = getattr(
+        config, "audio_encoder_name", "UsefulSensors/moonshine-streaming-medium"
+    )
+    feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(audio_encoder_name)
+
+    ds = load_dataset(dataset_id)[split]
+    total_samples = len(ds)
+    effective_limit = total_samples if limit <= 0 else min(limit, total_samples)
+    rows = [ds[i] for i in range(effective_limit)]
+    print(
+        f"[eval_checkpoint] Evaluating {repo_id} ({fmt_label}) on {effective_limit}/{total_samples} samples "
+        f"(batch_size={batch_size}, iterations={iterations}, length_mode={length_mode})...",
+        flush=True,
+    )
+
+    summary, details = eval_mod.run_evaluation(
+        model=model,
+        tokenizer=tokenizer,
+        feature_extractor=feature_extractor,
+        rows=rows,
+        device="cuda",
+        batch_size=batch_size,
+        iterations=iterations,
+        strategy=strategy,
+        length_mode=length_mode,
+        length_beam=length_beam,
+        max_length=max_length,
+        warmup_batches=warmup_batches,
+        show_progress=False,
+    )
+
+    gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
+    elapsed_sec = time.monotonic() - t_start
+    est_cost_usd = (elapsed_sec / 3600.0) * hourly_usd
+    payload = {
+        "config": {
+            "repo_id": repo_id,
+            "dataset_id": dataset_id,
+            "split": split,
+            "limit": limit,
+            "batch_size": batch_size,
+            "iterations": iterations,
+            "strategy": strategy,
+            "length_mode": length_mode,
+            "length_beam": length_beam,
+            "max_length": max_length,
+            "seed": seed,
+            "warmup_batches": warmup_batches,
+            "resolved_device": "cuda",
+            "gpu": gpu_name,
+            "checkpoint_format": fmt_label,
+            "num_samples": len(details["refs"]),
+        },
+        "summary": {"english": summary},
+        "details": {"english": details},
+        "elapsed_seconds": round(elapsed_sec, 2),
+        "hourly_usd": hourly_usd,
+        "estimated_cost_usd": round(est_cost_usd, 4),
+    }
+    _write_json_atomic(Path(output_json), payload)
+    volume.commit()
+    print(
+        f"[eval_checkpoint] Done on {gpu_name} in {elapsed_sec:.2f}s (${est_cost_usd:.4f}): {json.dumps(summary, indent=2)}",
+        flush=True,
+    )
+    return {
+        "output_json": output_json,
+        "gpu": gpu_name,
+        "hourly_usd": hourly_usd,
+        "summary": summary,
+        "elapsed_seconds": round(elapsed_sec, 2),
+        "estimated_cost_usd": round(est_cost_usd, 4),
+    }
+
+
+@app.local_entrypoint()
+def main(
+    action: str = "train",
+    gpu: str = "l40s",
+    config: str = "configs/vi2en_mmbert_prefix.json",
+    mode: str = "sweep",
+    smoke: bool = False,
+    resume: bool = True,
+    max_steps: int | None = None,
+    stop_after_steps: int | None = None,
+    resume_from_checkpoint: str | None = None,
+    per_device_train_batch_size: int | None = None,
+    per_device_eval_batch_size: int | None = None,
+    gradient_accumulation_steps: int | None = None,
+    learning_rate: float | None = None,
+    audio_lr_multiplier: float | None = None,
+    audio_pad_multiple: int | None = None,
+    text_pad_multiple: int | None = None,
+    eval_steps: int | None = None,
+    val_samples: int | None = None,
+    run_name: str | None = None,
+    use_torch_compile: bool = True,
+    push_best: bool | None = None,
+    max_runtime_hours: float | None = None,
+    min_bleu_at_4k: float | None = None,
+    warmup_steps: int = 16,
+    measure_steps: int = 16,
+    effective_batch_size: int = 256,
+    repo_id: str = "",
+    output_json: str = f"{VOLUME_MOUNT_PATH}/logs/eval_vi2en.json",
+    dataset_id: str = "aiai-laboratory/vietspeech-validation-translated",
+    split: str = "validation",
+    limit: int = 100,
+    batch_size: int = 64,
+    iterations: int = 10,
+    strategy: str = "reparam-uncond-deterministic-cosine",
+    length_mode: str = "oracle",
+) -> None:
+    """Dispatch ``benchmark``, ``train``, or ``eval`` on the requested Modal GPU (``l40s`` or ``h100``)."""
+    modal_gpu, hourly_usd = resolve_gpu_spec(gpu)
+    print(f"[main] action={action} gpu={modal_gpu} (${hourly_usd:.2f}/hr)", flush=True)
+
+    if action == "benchmark":
+        res = benchmark.with_options(gpu=modal_gpu).remote(
+            config=config,
+            mode=mode,
+            warmup_steps=warmup_steps,
+            measure_steps=measure_steps,
+            effective_batch_size=effective_batch_size,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+    elif action == "train":
+        res = train.with_options(gpu=modal_gpu).remote(
+            config=config,
+            smoke=smoke,
+            resume=resume,
+            max_steps=max_steps,
+            stop_after_steps=stop_after_steps,
+            resume_from_checkpoint=resume_from_checkpoint,
+            per_device_train_batch_size=per_device_train_batch_size,
+            per_device_eval_batch_size=per_device_eval_batch_size,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            learning_rate=learning_rate,
+            audio_lr_multiplier=audio_lr_multiplier,
+            audio_pad_multiple=audio_pad_multiple,
+            text_pad_multiple=text_pad_multiple,
+            eval_steps=eval_steps,
+            val_samples=val_samples,
+            run_name=run_name,
+            use_torch_compile=use_torch_compile,
+            push_best=push_best,
+            max_runtime_hours=max_runtime_hours,
+            min_bleu_at_4k=min_bleu_at_4k,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+    elif action == "eval":
+        if not repo_id:
+            raise ValueError("--repo-id is required when --action eval")
+        res = eval_checkpoint.with_options(gpu=modal_gpu).remote(
+            repo_id=repo_id,
+            output_json=output_json,
+            dataset_id=dataset_id,
+            split=split,
+            limit=limit,
+            batch_size=batch_size,
+            iterations=iterations,
+            strategy=strategy,
+            length_mode=length_mode,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+    else:
+        raise ValueError(
+            f"Unsupported action='{action}'. Expected benchmark, train, or eval."
+        )

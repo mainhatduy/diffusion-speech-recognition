@@ -21,8 +21,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from data.vi2en_mmbert import StreamingVi2EnMmBertDataset
 from modal_app.train_app import (
+    H100_HOURLY_USD,
+    L40S_HOURLY_USD,
     _resolve_wandb_setting,
     compute_shard_ranges,
+    partition_files,
+    resolve_gpu_spec,
 )
 from model.backbones import ModernBertAdapter
 from model.dd_model import (
@@ -239,10 +243,18 @@ def test_length_grouped_streaming_batching_and_worker_cap(tmp_path):
 
 
 def test_compute_shard_ranges_and_wandb_resolution(monkeypatch):
-    """Verify shard range slicing and optional W&B resolution."""
+    """Verify shard range slicing, GPU spec resolution, file partitioning, and W&B resolution."""
     assert compute_shard_ranges(2, 25, 10) == [(2, 12), (12, 22), (22, 25)]
     assert compute_shard_ranges(2, 151, 10)[-1] == (142, 151)
     assert len(compute_shard_ranges(2, 151, 10)) == 15
+
+    assert resolve_gpu_spec("l40s") == ("L40S", L40S_HOURLY_USD)
+    assert resolve_gpu_spec("H100") == ("H100", H100_HOURLY_USD)
+    assert partition_files(["a", "b", "c", "d", "e"], chunk_size=2) == [
+        ["a", "b"],
+        ["c", "d"],
+        ["e"],
+    ]
 
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
     monkeypatch.delenv("WANDB_TOKEN", raising=False)

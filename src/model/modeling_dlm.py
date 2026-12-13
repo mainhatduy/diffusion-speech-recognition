@@ -90,6 +90,10 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         "model.lm_head.decoder.bias",
         "model.decoder.weight",
     ]
+    _keys_to_ignore_on_load_unexpected: ClassVar[set[str]] = {
+        r"length_trm\..*",
+        r"length_predictor\..*",
+    }
     _tied_weights_keys = None
 
     def __init__(self, config: DiscreteDiffusionConfig):
@@ -135,82 +139,98 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             "vi2en_mmbert",
         ]
         if self.has_audio_encoder:
-            audio_encoder_name = getattr(
-                config, "audio_encoder_name", "facebook/mms-300m"
-            )
-            pretrained_audio_encoder = getattr(
-                config, "pretrained_audio_encoder", False
-            )
+            load_audio_encoder = getattr(config, "load_audio_encoder", True)
+            if load_audio_encoder:
+                audio_encoder_name = getattr(
+                    config, "audio_encoder_name", "facebook/mms-300m"
+                )
+                pretrained_audio_encoder = getattr(
+                    config, "pretrained_audio_encoder", False
+                )
 
-            # Check if we are inside accelerate's init_empty_weights context manager.
-            # If so, temporarily restore the original register_parameter method so the audio encoder
-            # is loaded on CPU/GPU with its actual weights instead of being an empty meta tensor.
-            is_patched = (
-                hasattr(nn.Module.register_parameter, "__code__")
-                and "register_empty_parameter"
-                in nn.Module.register_parameter.__code__.co_name
-            )
-            original_register = None
-            if is_patched:
-                closure = nn.Module.register_parameter.__closure__
-                if closure is not None:
-                    for cell in closure:
-                        val = cell.cell_contents
-                        if callable(val) and val.__name__ == "register_parameter":
-                            original_register = val
-                            break
+                # Check if we are inside accelerate's init_empty_weights context manager.
+                # If so, temporarily restore the original register_parameter method so the audio encoder
+                # is loaded on CPU/GPU with its actual weights instead of being an empty meta tensor.
+                is_patched = (
+                    hasattr(nn.Module.register_parameter, "__code__")
+                    and "register_empty_parameter"
+                    in nn.Module.register_parameter.__code__.co_name
+                )
+                original_register = None
+                if is_patched:
+                    closure = nn.Module.register_parameter.__closure__
+                    if closure is not None:
+                        for cell in closure:
+                            val = cell.cell_contents
+                            if callable(val) and val.__name__ == "register_parameter":
+                                original_register = val
+                                break
 
-            with torch.device("cpu"):
+                with torch.device("cpu"):
 
-                def _init_audio_encoder():
-                    if "moonshine" in audio_encoder_name:
-                        from transformers import MoonshineStreamingModel
+                    def _init_audio_encoder():
+                        if "moonshine" in audio_encoder_name:
+                            from transformers import MoonshineStreamingModel
 
-                        if pretrained_audio_encoder:
-                            moonshine_model = MoonshineStreamingModel.from_pretrained(
-                                audio_encoder_name,
-                                cache_dir=getattr(config, "cache_dir", None),
-                            )
+                            if pretrained_audio_encoder:
+                                moonshine_model = (
+                                    MoonshineStreamingModel.from_pretrained(
+                                        audio_encoder_name,
+                                        cache_dir=getattr(config, "cache_dir", None),
+                                    )
+                                )
+                            else:
+                                from transformers import AutoConfig
+
+                                moonshine_config = AutoConfig.from_pretrained(
+                                    audio_encoder_name,
+                                    cache_dir=getattr(config, "cache_dir", None),
+                                )
+                                moonshine_model = MoonshineStreamingModel(
+                                    moonshine_config
+                                )
+                            return moonshine_model.encoder
                         else:
-                            from transformers import AutoConfig
+                            if pretrained_audio_encoder:
+                                return Wav2Vec2Model.from_pretrained(
+                                    audio_encoder_name,
+                                    cache_dir=getattr(config, "cache_dir", None),
+                                )
+                            else:
+                                from transformers import AutoConfig
 
-                            moonshine_config = AutoConfig.from_pretrained(
-                                audio_encoder_name,
-                                cache_dir=getattr(config, "cache_dir", None),
-                            )
-                            moonshine_model = MoonshineStreamingModel(moonshine_config)
-                        return moonshine_model.encoder
+                                wav2vec2_config = AutoConfig.from_pretrained(
+                                    audio_encoder_name,
+                                    cache_dir=getattr(config, "cache_dir", None),
+                                )
+                                return Wav2Vec2Model(wav2vec2_config)
+
+                    if original_register is not None:
+                        old_patched = nn.Module.register_parameter
+                        nn.Module.register_parameter = original_register
+                        try:
+                            self.audio_encoder = _init_audio_encoder()
+                        finally:
+                            nn.Module.register_parameter = old_patched
                     else:
-                        if pretrained_audio_encoder:
-                            return Wav2Vec2Model.from_pretrained(
-                                audio_encoder_name,
-                                cache_dir=getattr(config, "cache_dir", None),
-                            )
-                        else:
-                            from transformers import AutoConfig
-
-                            wav2vec2_config = AutoConfig.from_pretrained(
-                                audio_encoder_name,
-                                cache_dir=getattr(config, "cache_dir", None),
-                            )
-                            return Wav2Vec2Model(wav2vec2_config)
-
-                if original_register is not None:
-                    old_patched = nn.Module.register_parameter
-                    nn.Module.register_parameter = original_register
-                    try:
                         self.audio_encoder = _init_audio_encoder()
-                    finally:
-                        nn.Module.register_parameter = old_patched
-                else:
-                    self.audio_encoder = _init_audio_encoder()
 
-            # Freeze the audio encoder
-            for param in self.audio_encoder.parameters():
-                param.requires_grad = False
-            self.audio_encoder.eval()
+                # Freeze the audio encoder
+                for param in self.audio_encoder.parameters():
+                    param.requires_grad = False
+                self.audio_encoder.eval()
 
-            audio_hidden_size = self.audio_encoder.config.hidden_size
+                audio_hidden_size = self.audio_encoder.config.hidden_size
+            else:
+                audio_hidden_size = getattr(config, "audio_hidden_size", None)
+                if audio_hidden_size is None or int(audio_hidden_size) <= 0:
+                    raise ValueError(
+                        "audio_hidden_size must be set to a positive integer when "
+                        "load_audio_encoder=False."
+                    )
+                audio_hidden_size = int(audio_hidden_size)
+                self.audio_encoder = None
+
             self.audio_projector = nn.Linear(audio_hidden_size, self.config.hidden_size)
 
             audio_fusion_strategy = getattr(config, "audio_fusion_strategy", "prefix")
@@ -227,22 +247,29 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             self.modality_embedding = None
 
         # Length predictor (optional, as in original code)
-        self.length_trm = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(
-                d_model=self.config.hidden_size,
-                nhead=self.config.num_attention_heads,
-                dim_feedforward=self.config.intermediate_size,
-                batch_first=True,
-            ),
-            num_layers=1,
-        )
-        self.length_predictor = nn.Sequential(
-            nn.Linear(self.config.hidden_size, self.config.intermediate_size),
-            nn.Tanh(),
-            nn.Linear(
-                self.config.intermediate_size, self.config.max_position_embeddings
-            ),
-        )
+        skip_legacy_length = bool(
+            getattr(config, "skip_legacy_length_head", False)
+        ) and not bool(getattr(config, "train_length", False))
+        if skip_legacy_length:
+            self.length_trm = None
+            self.length_predictor = None
+        else:
+            self.length_trm = nn.TransformerEncoder(
+                nn.TransformerEncoderLayer(
+                    d_model=self.config.hidden_size,
+                    nhead=self.config.num_attention_heads,
+                    dim_feedforward=self.config.intermediate_size,
+                    batch_first=True,
+                ),
+                num_layers=1,
+            )
+            self.length_predictor = nn.Sequential(
+                nn.Linear(self.config.hidden_size, self.config.intermediate_size),
+                nn.Tanh(),
+                nn.Linear(
+                    self.config.intermediate_size, self.config.max_position_embeddings
+                ),
+            )
 
         # Replace RobertaLayers with CrossAttnRobertaLayer if strategy is deep_cross_attn
         audio_fusion_strategy = getattr(config, "audio_fusion_strategy", "prefix")
@@ -651,6 +678,11 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         Returns:
             Logits over possible target sequence lengths.
         """
+        if self.length_trm is None or self.length_predictor is None:
+            raise RuntimeError(
+                "Legacy length head is disabled (skip_legacy_length_head=True). "
+                "Use oracle_length=True or length_mode='syllable'."
+            )
         attention_mask = input_ids.ne(self.pad_id).int()
         with torch.no_grad():
             _embeds = self.backbone_adapter.embed_tokens(input_ids)
@@ -759,6 +791,12 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                     device=audio_embeds.device,
                 )
         elif self.has_audio_encoder and audio_features is not None:
+            if self.audio_encoder is None:
+                raise RuntimeError(
+                    "Raw audio_features were passed at runtime, but audio_encoder is "
+                    "not loaded (load_audio_encoder=False). Pass precomputed_audio_embeds "
+                    "or set load_audio_encoder=True."
+                )
             with torch.no_grad():
                 audio_outputs = self.audio_encoder(
                     audio_features, attention_mask=audio_attention_mask

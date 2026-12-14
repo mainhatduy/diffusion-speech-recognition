@@ -7,6 +7,7 @@ log-duration features to predict the target English token count.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Sequence
 from typing import Any
@@ -708,3 +709,130 @@ def apply_length_training_mode(model: nn.Module, length_training_stage: bool) ->
     for name, module in model.named_children():
         if name != "syllable_length_predictor":
             module.eval()
+
+
+def _hash_tensor(tensor: torch.Tensor) -> tuple[tuple[int, ...], str, str]:
+    """Return ``(shape, dtype_str, sha256_hex)`` for a tensor across any dtype."""
+    raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+    return tuple(tensor.shape), str(tensor.dtype), hashlib.sha256(raw).hexdigest()
+
+
+def snapshot_generator_checksums(
+    model: nn.Module,
+) -> dict[str, tuple[tuple[int, ...], str, str]]:
+    """Capture exact SHA-256 checksums for all non-predictor generator parameters.
+
+    Args:
+        model: Diffusion model wrapping the generator and ``syllable_length_predictor``.
+
+    Returns:
+        Mapping from parameter name to ``(shape, dtype_str, sha256_hex)``.
+    """
+    return {
+        name: _hash_tensor(param)
+        for name, param in model.named_parameters()
+        if not name.startswith("syllable_length_predictor.")
+    }
+
+
+def verify_generator_unchanged(
+    model: nn.Module,
+    baseline: dict[str, tuple[tuple[int, ...], str, str]],
+) -> dict[str, Any]:
+    """Verify every generator parameter matches ``baseline`` byte-for-byte.
+
+    Args:
+        model: Diffusion model after length-stage training/calibration.
+        baseline: Snapshot returned by :func:`snapshot_generator_checksums`.
+
+    Returns:
+        Summary dict with ``checked_params`` count and ``verified`` boolean.
+
+    Raises:
+        RuntimeError: If any generator parameter is missing, added, or modified.
+    """
+    current = snapshot_generator_checksums(model)
+    if set(current) != set(baseline):
+        missing = sorted(set(baseline) - set(current))
+        extra = sorted(set(current) - set(baseline))
+        raise RuntimeError(
+            f"Generator parameter set changed: missing={missing[:5]}, extra={extra[:5]}"
+        )
+    changed = [name for name, sig in baseline.items() if current[name] != sig]
+    if changed:
+        raise RuntimeError(
+            f"Frozen generator parameter(s) modified during length stage: {changed[:5]}"
+        )
+    return {"verified": True, "checked_params": len(current)}
+
+
+def verify_length_stage_wiring(
+    model: nn.Module,
+    incompatible_keys: Any = None,
+) -> dict[str, Any]:
+    """Audit frozen-generator and trainable-predictor invariants for length training.
+
+    Args:
+        model: Diffusion model configured via ``configure_length_training(True)``.
+        incompatible_keys: Optional ``IncompatibleKeys`` returned by
+            ``model.load_state_dict(..., strict=False)``.
+
+    Returns:
+        Dictionary summarizing parameter counts and audio-encoder state.
+
+    Raises:
+        RuntimeError: If unexpected keys were dropped, non-predictor generator keys
+            were missing, or any generator parameter has ``requires_grad=True``.
+    """
+    if incompatible_keys is not None:
+        unexpected = list(getattr(incompatible_keys, "unexpected_keys", []))
+        if unexpected:
+            raise RuntimeError(
+                f"Unexpected generator keys dropped on checkpoint load: {unexpected[:10]}"
+            )
+        allowed_tied = {
+            "model.decoder.weight",
+            "model.lm_head.decoder.weight",
+            "model.lm_head.decoder.bias",
+        }
+        missing = [
+            k
+            for k in getattr(incompatible_keys, "missing_keys", [])
+            if not k.startswith("syllable_length_predictor.") and k not in allowed_tied
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Generator keys missing/randomly initialized on load: {missing[:10]}"
+            )
+
+    predictor_trainable = 0
+    frozen_generator = 0
+    bad_trainable: list[str] = []
+    bad_frozen: list[str] = []
+    for name, param in model.named_parameters():
+        if name.startswith("syllable_length_predictor."):
+            if param.requires_grad:
+                predictor_trainable += param.numel()
+            else:
+                bad_frozen.append(name)
+        else:
+            if param.requires_grad:
+                bad_trainable.append(name)
+            else:
+                frozen_generator += param.numel()
+
+    if bad_trainable:
+        raise RuntimeError(
+            f"Non-predictor generator parameters remain trainable: {bad_trainable[:10]}"
+        )
+    if bad_frozen or predictor_trainable == 0:
+        raise RuntimeError(
+            f"SyllableLengthPredictor parameters are not trainable (bad_frozen={bad_frozen[:5]})"
+        )
+
+    return {
+        "total_params": frozen_generator + predictor_trainable,
+        "frozen_generator_params": frozen_generator,
+        "trainable_params": predictor_trainable,
+        "audio_encoder_loaded": getattr(model, "audio_encoder", None) is not None,
+    }

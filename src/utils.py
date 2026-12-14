@@ -108,6 +108,8 @@ def load_ckpt(model, ckpt_path, do_train=False):
             )
 
         incompatible = model.load_state_dict(state_dict, strict=False)
+        if hasattr(model, "backbone_adapter") and model.backbone_adapter is not None:
+            model.backbone_adapter.tie_weights()
         logger.info(incompatible)
 
     _apply_checkpoint_buffer_config(model, ckpt_path)

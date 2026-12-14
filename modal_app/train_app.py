@@ -2300,6 +2300,9 @@ def eval_checkpoint(
             "resolved_device": "cuda",
             "gpu": gpu_name,
             "checkpoint_format": fmt_label,
+            "model_length_mode": getattr(config, "length_mode", "legacy"),
+            "infer_buffer_ratio": getattr(config, "infer_buffer_ratio", None),
+            "infer_buffer_min": getattr(config, "infer_buffer_min", None),
             "num_samples": len(details["refs"]),
         },
         "summary": {"english": summary},
@@ -2318,10 +2321,733 @@ def eval_checkpoint(
         "output_json": output_json,
         "gpu": gpu_name,
         "hourly_usd": hourly_usd,
+        "model_length_mode": getattr(config, "length_mode", "legacy"),
+        "infer_buffer_ratio": getattr(config, "infer_buffer_ratio", None),
+        "infer_buffer_min": getattr(config, "infer_buffer_min", None),
         "summary": summary,
         "elapsed_seconds": round(elapsed_sec, 2),
         "estimated_cost_usd": round(est_cost_usd, 4),
     }
+
+
+def _load_raw_state_dict(ckpt_dir: str | Path) -> dict[str, Any]:
+    """Load raw ``pytorch_model.bin`` or ``model.safetensors`` from a local checkpoint."""
+    import torch
+
+    ckpt_path = Path(ckpt_dir)
+    st_path = ckpt_path / "model.safetensors"
+    if st_path.is_file():
+        from safetensors.torch import load_file
+
+        return load_file(str(st_path), device="cpu")
+    bin_path = ckpt_path / "pytorch_model.bin"
+    if bin_path.is_file():
+        return torch.load(str(bin_path), map_location="cpu", weights_only=True)
+    raise FileNotFoundError(
+        f"No model.safetensors or pytorch_model.bin found in '{ckpt_dir}'."
+    )
+
+
+def _verify_saved_checkpoint_generator_matches(
+    saved_ckpt_dir: str | Path,
+    base_ckpt_dir: str | Path,
+) -> dict[str, Any]:
+    """Verify saved combined checkpoint retains byte-identical generator weights."""
+    import hashlib
+
+    import torch
+
+    base_sd = _load_raw_state_dict(base_ckpt_dir)
+    saved_sd = _load_raw_state_dict(saved_ckpt_dir)
+
+    def _sig(t: torch.Tensor) -> str:
+        raw = t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+        return hashlib.sha256(raw).hexdigest()
+
+    checked = 0
+    for key, base_val in base_sd.items():
+        if key not in saved_sd:
+            raise RuntimeError(f"Saved checkpoint missing generator key '{key}'.")
+        if _sig(base_val) != _sig(saved_sd[key]):
+            raise RuntimeError(
+                f"Saved checkpoint modified frozen generator tensor '{key}'."
+            )
+        checked += 1
+
+    extra_gen = [
+        k
+        for k in saved_sd
+        if k not in base_sd and not k.startswith("syllable_length_predictor.")
+    ]
+    if extra_gen:
+        raise RuntimeError(
+            f"Saved checkpoint contains unexpected non-predictor keys: {extra_gen[:5]}"
+        )
+    return {"verified": True, "generator_keys_checked": checked}
+
+
+def _push_length_checkpoint_to_hub(
+    *,
+    best_ckpt: str,
+    hub_model_id: str,
+    ckpt_root: Path,
+) -> str | None:
+    """Push calibrated length-stage checkpoint and root artifacts to HF Hub."""
+    token = os.getenv("HF_TOKEN")
+    if not token:
+        return None
+    push_mod = _load_script_module(
+        "scripts/model-manager/push_checkpoint.py", "push_checkpoint"
+    )
+    push_mod.push_checkpoint_to_hub(
+        repo_id=hub_model_id,
+        checkpoint_dir=os.path.normpath(best_ckpt),
+        repo_type="model",
+        token=token,
+    )
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=token)
+    for root_file in (
+        "config.json",
+        "length_calibration.json",
+        "pytorch_model.bin",
+        "model.safetensors",
+        "vocab_map.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+    ):
+        for candidate_dir in (Path(best_ckpt), ckpt_root):
+            candidate = candidate_dir / root_file
+            if candidate.is_file():
+                api.upload_file(
+                    path_or_fileobj=str(candidate),
+                    path_in_repo=root_file,
+                    repo_id=hub_model_id,
+                    repo_type="model",
+                    commit_message=f"Upload {root_file} to repository root",
+                )
+                break
+    return hub_model_id
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    timeout=3600,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=_resolve_training_secrets(),
+)
+def train_length(
+    config: str = "configs/vi2en_mmbert_length.json",
+    smoke: bool = False,
+    resume: bool = False,
+    finetune_from_model: str | None = None,
+    max_steps: int | None = None,
+    eval_steps: int | None = None,
+    save_steps: int | None = None,
+    per_device_train_batch_size: int | None = None,
+    per_device_eval_batch_size: int | None = None,
+    gradient_accumulation_steps: int | None = None,
+    learning_rate: float | None = None,
+    warmup_steps: float | None = None,
+    lr_scheduler_type: str | None = None,
+    dev_eval_samples: int | None = None,
+    audio_pad_multiple: int | None = None,
+    text_pad_multiple: int | None = None,
+    run_name: str | None = None,
+    calibrate: bool | None = None,
+    coverage_target: float = 0.97,
+    push_best: bool | None = None,
+    hub_model_id: str | None = None,
+) -> dict[str, Any]:
+    """Train ``SyllableLengthPredictor`` on frozen generator weights on 1x GPU."""
+    _ensure_remote_sys_path()
+    volume.reload()
+    t_start = time.monotonic()
+
+    import torch
+    import transformers
+    from transformers import TrainerCallback
+    from transformers.trainer_utils import get_last_checkpoint
+
+    from data.dd_data import (
+        DiscreteDiffusionDataArguments,
+        DiscreteDiffusionDataCollator,
+    )
+    from data.vi2en_mmbert import StreamingVi2EnMmBertDataset
+    from dd_generator import (
+        DiscreteDiffusionGenerator,
+        DiscreteDiffusionGeneratorArguments,
+    )
+    from model.dd_model import DiscreteDiffusionModelArguments
+    from model.syllable_length_predictor import (
+        snapshot_generator_checksums,
+        verify_generator_unchanged,
+        verify_length_stage_wiring,
+    )
+    from trainer.dd_trainer import (
+        DiscreteDiffusionTrainingArguments,
+        SyllableLengthTrainer,
+        compute_length_metrics,
+    )
+    from utils import argument_filter, load_model_tokenizer
+
+    _configure_cuda_math(enable_tf32=True)
+    torch.cuda.reset_peak_memory_stats()
+
+    full_root = Path(FULL_DATA_DIR)
+    if (
+        not (full_root / "metadata.json").is_file()
+        or not (full_root / "data" / "dev").is_dir()
+    ):
+        raise FileNotFoundError(
+            f"Staged dataset missing at '{FULL_DATA_DIR}'. Expected pre-staged train/dev/validation splits."
+        )
+
+    config_path = _resolve_config_path(config)
+    parser = transformers.HfArgumentParser(
+        (
+            DiscreteDiffusionDataArguments,
+            DiscreteDiffusionModelArguments,
+            DiscreteDiffusionTrainingArguments,
+            DiscreteDiffusionGeneratorArguments,
+        )
+    )
+    data_args, model_args, train_args, gen_args = parser.parse_json_file(
+        json_file=config_path, allow_extra_keys=True
+    )
+
+    run_base_name = (
+        run_name
+        or getattr(train_args, "run_name", None)
+        or "vi2en_mmbert_pilot_10k_length"
+    )
+    run_suffix = "_smoke" if smoke and not run_base_name.endswith("_smoke") else ""
+    run_id = f"{run_base_name}{run_suffix}"
+    train_args.run_name = run_id
+
+    ckpt_root = Path(f"{VOLUME_MOUNT_PATH}/checkpoints/{run_id}")
+    log_root = Path(f"{VOLUME_MOUNT_PATH}/logs/{run_id}")
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+    log_root.mkdir(parents=True, exist_ok=True)
+    metrics_jsonl = log_root / "metrics.jsonl"
+
+    if not resume:
+        # Ensure stale config.json/checkpoints do not interfere on fresh runs.
+        for old_file in ("config.json", "length_calibration.json", "pytorch_model.bin"):
+            stale = ckpt_root / old_file
+            if stale.is_file():
+                stale.unlink()
+
+    train_args.output_dir = str(ckpt_root)
+    train_args.cache_dir = f"{VOLUME_MOUNT_PATH}/hf_cache"
+    model_args.cache_dir = f"{VOLUME_MOUNT_PATH}/hf_cache"
+    data_args.cache_dir = f"{VOLUME_MOUNT_PATH}/hf_cache"
+    data_args.precomputed_data_dir = FULL_DATA_DIR
+
+    train_args.length_training_stage = True
+    train_args.length_coverage_target = float(coverage_target)
+    train_args.bf16 = True
+    train_args.bf16_full_eval = True
+    train_args.optim = "adamw_torch_fused"
+    train_args.dataloader_num_workers = max(4, int(train_args.dataloader_num_workers))
+    train_args.dataloader_pin_memory = True
+    train_args.dataloader_prefetch_factor = 4
+    train_args.dataloader_persistent_workers = True
+    train_args.remove_unused_columns = False
+    train_args.push_to_hub = False
+
+    if per_device_train_batch_size is not None:
+        train_args.per_device_train_batch_size = int(per_device_train_batch_size)
+    if per_device_eval_batch_size is not None:
+        train_args.per_device_eval_batch_size = int(per_device_eval_batch_size)
+    if gradient_accumulation_steps is not None:
+        train_args.gradient_accumulation_steps = int(gradient_accumulation_steps)
+    if learning_rate is not None:
+        train_args.learning_rate = float(learning_rate)
+    if warmup_steps is not None:
+        train_args.warmup_steps = (
+            float(warmup_steps) if warmup_steps < 1.0 else int(warmup_steps)
+        )
+    if lr_scheduler_type is not None:
+        train_args.lr_scheduler_type = lr_scheduler_type
+    if audio_pad_multiple is not None:
+        data_args.audio_pad_multiple = int(audio_pad_multiple)
+    if text_pad_multiple is not None:
+        data_args.text_pad_multiple = int(text_pad_multiple)
+
+    if smoke:
+        train_args.max_steps = int(max_steps) if max_steps is not None else 500
+        train_args.eval_strategy = "steps"
+        train_args.eval_steps = int(eval_steps) if eval_steps is not None else 100
+        train_args.save_strategy = "steps"
+        train_args.save_steps = int(save_steps) if save_steps is not None else 250
+        train_args.logging_steps = 25
+        train_args.load_best_model_at_end = False
+        periodic_dev_cap = (
+            int(dev_eval_samples) if dev_eval_samples is not None else 500
+        )
+    else:
+        if max_steps is not None:
+            train_args.max_steps = int(max_steps)
+        if eval_steps is not None:
+            train_args.eval_steps = int(eval_steps)
+        if save_steps is not None:
+            train_args.save_steps = int(save_steps)
+        periodic_dev_cap = (
+            int(dev_eval_samples) if dev_eval_samples is not None else 1000
+        )
+
+    data_args.streaming_length_grouping = True
+    data_args.length_group_batch_size = train_args.per_device_train_batch_size
+    data_args.length_group_pool_batches = 16
+    data_args.dev_streaming_size = periodic_dev_cap
+
+    base_generator_ckpt = (
+        finetune_from_model
+        or getattr(train_args, "finetune_from_model", None)
+        or f"{VOLUME_MOUNT_PATH}/checkpoints/vi2en_mmbert_pilot_10k/checkpoint-8000"
+    )
+    train_args.finetune_from_model = base_generator_ckpt
+
+    model_args.dataset_type = data_args.dataset_type
+    model_args.audio_encoder_name = data_args.audio_encoder_name
+    model_args.train_length = False
+    model_args.load_audio_encoder = False
+    model_args.audio_hidden_size = int(
+        getattr(model_args, "audio_hidden_size", 768) or 768
+    )
+    model_args.skip_legacy_length_head = True
+    model_args.length_mode = "syllable"
+    model_args.infer_buffer_ratio = getattr(gen_args, "infer_buffer_ratio", 0.1)
+    model_args.infer_buffer_min = getattr(gen_args, "infer_buffer_min", 2)
+
+    model, tokenizer = load_model_tokenizer(model_args, do_train=True)
+    base_state_dict = _load_raw_state_dict(base_generator_ckpt)
+    if hasattr(model, "backbone_adapter") and model.backbone_adapter is not None:
+        model.backbone_adapter.fix_tied_weights_in_state_dict(
+            base_state_dict, prefix="model."
+        )
+    incompatible = model.load_state_dict(base_state_dict, strict=False)
+    if hasattr(model, "backbone_adapter") and model.backbone_adapter is not None:
+        model.backbone_adapter.tie_weights()
+
+    model.configure_length_training(True)
+    wiring = verify_length_stage_wiring(model, incompatible_keys=incompatible)
+    gen_checksums = snapshot_generator_checksums(model)
+    print(
+        f"[{run_id}] Length-stage wiring verified against '{base_generator_ckpt}': "
+        f"{json.dumps(wiring)}",
+        flush=True,
+    )
+
+    report_to = _resolve_wandb_setting(train_args.report_to, run_id)
+    train_args.report_to = [report_to] if report_to != "none" else []
+
+    train_set, _, _ = StreamingVi2EnMmBertDataset.load_data(
+        data_args,
+        tokenizer,
+        train=True,
+        valid=False,
+        test=False,
+        model_args=model_args,
+    )
+    dev_eval_set = StreamingVi2EnMmBertDataset.load_dev_data(
+        data_args, tokenizer, model_args=model_args
+    )
+    if dev_eval_set is None:
+        raise RuntimeError(f"Failed to load data/dev from '{FULL_DATA_DIR}'.")
+
+    collator = DiscreteDiffusionDataCollator(
+        bos_id=tokenizer.bos_token_id,
+        eos_id=tokenizer.eos_token_id,
+        pad_id=tokenizer.pad_token_id,
+        audio_pad_multiple=int(getattr(data_args, "audio_pad_multiple", 1)),
+        text_pad_multiple=int(getattr(data_args, "text_pad_multiple", 1)),
+    )
+    generator = DiscreteDiffusionGenerator(gen_args, tokenizer=tokenizer)
+
+    loss_history: list[dict[str, Any]] = []
+    eff_batch = int(train_args.per_device_train_batch_size) * int(
+        train_args.gradient_accumulation_steps
+    )
+    perf_state = {
+        "step_t0": None,
+        "interval_train_s": 0.0,
+        "interval_steps": 0,
+        "total_train_s": 0.0,
+        "total_steps": 0,
+    }
+
+    class _LengthPersistenceCallback(TrainerCallback):
+        """Log step metrics, throughput, and commit checkpoints to Volume."""
+
+        def on_step_begin(self, args, state, control, **_kwargs):
+            perf_state["step_t0"] = time.perf_counter()
+
+        def on_step_end(self, args, state, control, **_kwargs):
+            if perf_state["step_t0"] is not None:
+                dt = time.perf_counter() - perf_state["step_t0"]
+                perf_state["interval_train_s"] += dt
+                perf_state["interval_steps"] += 1
+                perf_state["total_train_s"] += dt
+                perf_state["total_steps"] += 1
+                perf_state["step_t0"] = None
+
+        def on_log(self, args, state, state_logs=None, logs=None, **_kwargs):
+            payload_logs = logs if logs is not None else state_logs
+            if payload_logs is None:
+                return
+            entry: dict[str, Any] = {
+                "step": int(state.global_step),
+                "elapsed_s": round(time.monotonic() - t_start, 2),
+                **payload_logs,
+            }
+            if perf_state["interval_steps"] > 0 and "loss" in payload_logs:
+                mean_step_s = (
+                    perf_state["interval_train_s"] / perf_state["interval_steps"]
+                )
+                entry["ms_per_step"] = round(mean_step_s * 1000.0, 2)
+                entry["samples_per_sec"] = round(eff_batch / max(1e-6, mean_step_s), 2)
+                perf_state["interval_train_s"] = 0.0
+                perf_state["interval_steps"] = 0
+            loss_history.append(entry)
+            _append_jsonl(metrics_jsonl, entry)
+            print(f"[{run_id}] {json.dumps(entry)}", flush=True)
+            import math
+
+            for key in ("loss", "grad_norm", "eval_loss"):
+                if key in payload_logs and not math.isfinite(float(payload_logs[key])):
+                    raise RuntimeError(
+                        f"Non-finite {key}={payload_logs[key]} detected at step {state.global_step}"
+                    )
+
+        def on_save(self, args, state, control, **_kwargs):
+            volume.commit()
+
+        def on_evaluate(self, args, state, control, metrics=None, **_kwargs):
+            if metrics is not None:
+                _append_jsonl(
+                    metrics_jsonl, {"step": int(state.global_step), **metrics}
+                )
+            volume.commit()
+
+    trainer = SyllableLengthTrainer(
+        model=model,
+        args=train_args,
+        train_dataset=train_set,
+        eval_dataset=dev_eval_set,
+        generator=generator,
+        data_collator=collator,
+        tokenizer=tokenizer,
+        compute_metrics=compute_length_metrics,
+        callbacks=[_LengthPersistenceCallback()],
+    )
+
+    tokenizer.save_pretrained(train_args.output_dir)
+    _write_json_atomic(
+        ckpt_root / "args.json",
+        {
+            "data": argument_filter(data_args.__dict__),
+            "generator": argument_filter(gen_args.__dict__),
+            "model": argument_filter(model_args.__dict__),
+            "train": argument_filter(train_args.__dict__),
+        },
+    )
+
+    resume_ckpt = None
+    if resume and ckpt_root.exists():
+        resume_ckpt = get_last_checkpoint(str(ckpt_root))
+        if resume_ckpt:
+            print(f"[{run_id}] Resuming from checkpoint: {resume_ckpt}", flush=True)
+
+    train_result = trainer.train(resume_from_checkpoint=resume_ckpt)
+    mem_check = verify_generator_unchanged(model, gen_checksums)
+    print(f"[{run_id}] In-memory generator checksum check: {mem_check}", flush=True)
+
+    should_calibrate = (not smoke) if calibrate is None else bool(calibrate)
+    calibration_result: dict[str, Any] | None = None
+
+    # Full dev evaluation/calibration without sample cap.
+    data_args.dev_streaming_size = None
+    full_dev_set = StreamingVi2EnMmBertDataset.load_dev_data(
+        data_args, tokenizer, model_args=model_args
+    )
+    if should_calibrate and full_dev_set is not None:
+        calibration_result = trainer.calibrate_buffer(
+            full_dev_set,
+            coverage_target=coverage_target,
+            save_checkpoint=True,
+        )
+    else:
+        trainer.save_model(str(ckpt_root))
+
+    best_ckpt = trainer.state.best_model_checkpoint or str(ckpt_root)
+    disk_check_best = _verify_saved_checkpoint_generator_matches(
+        best_ckpt, base_generator_ckpt
+    )
+    disk_check_root = _verify_saved_checkpoint_generator_matches(
+        ckpt_root, base_generator_ckpt
+    )
+    print(
+        f"[{run_id}] Saved checkpoint generator verification: best={disk_check_best}, root={disk_check_root}",
+        flush=True,
+    )
+
+    # Full dev (7,528 rows) and full validation (10,261 rows) length metrics.
+    dev_full_metrics = (
+        trainer.evaluate_length_split(full_dev_set) if full_dev_set is not None else {}
+    )
+    data_args.val_streaming_size = 100000
+    _, full_val_set, _ = StreamingVi2EnMmBertDataset.load_data(
+        data_args,
+        tokenizer,
+        train=False,
+        valid=True,
+        test=False,
+        model_args=model_args,
+    )
+    val_full_metrics = (
+        trainer.evaluate_length_split(full_val_set) if full_val_set is not None else {}
+    )
+    print(
+        f"[{run_id}] Full dev metrics: {json.dumps(dev_full_metrics)}",
+        flush=True,
+    )
+    print(
+        f"[{run_id}] Full validation metrics: {json.dumps(val_full_metrics)}",
+        flush=True,
+    )
+
+    should_push = (not smoke) if push_best is None else bool(push_best)
+    target_hub_id = (
+        hub_model_id
+        or getattr(train_args, "hub_model_id", None)
+        or "aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length"
+    )
+    pushed_repo = None
+    if should_push:
+        pushed_repo = _push_length_checkpoint_to_hub(
+            best_ckpt=best_ckpt,
+            hub_model_id=target_hub_id,
+            ckpt_root=ckpt_root,
+        )
+
+    gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
+    elapsed_sec = time.monotonic() - t_start
+    est_cost_usd = (elapsed_sec / 3600.0) * hourly_usd
+    peak_vram_gb = torch.cuda.max_memory_allocated() / (1024**3)
+    mean_step_s = perf_state["total_train_s"] / max(1, perf_state["total_steps"])
+
+    summary = {
+        "run_id": run_id,
+        "gpu": gpu_name,
+        "hourly_usd": hourly_usd,
+        "smoke": smoke,
+        "base_generator_checkpoint": base_generator_ckpt,
+        "wiring": wiring,
+        "generator_in_memory_check": mem_check,
+        "generator_disk_check_best": disk_check_best,
+        "generator_disk_check_root": disk_check_root,
+        "final_step": int(trainer.state.global_step),
+        "train_loss": float(train_result.training_loss),
+        "mean_ms_per_step": round(mean_step_s * 1000.0, 2),
+        "mean_samples_per_sec": round(eff_batch / max(1e-6, mean_step_s), 2),
+        "peak_vram_gb": round(peak_vram_gb, 2),
+        "best_checkpoint": best_ckpt,
+        "calibration": calibration_result,
+        "dev_full_metrics": dev_full_metrics,
+        "validation_full_metrics": val_full_metrics,
+        "pushed_repo": pushed_repo,
+        "loss_history": loss_history,
+        "elapsed_seconds": round(elapsed_sec, 2),
+        "estimated_cost_usd": round(est_cost_usd, 4),
+    }
+    _write_json_atomic(log_root / "run_summary.json", summary)
+    volume.commit()
+    print(f"[{run_id}] Summary:\n{json.dumps(summary, indent=2)}", flush=True)
+    return summary
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    timeout=1800,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def calibrate_length(
+    checkpoint_dir: str = f"{VOLUME_MOUNT_PATH}/checkpoints/vi2en_mmbert_pilot_10k_length",
+    base_generator_checkpoint: str = f"{VOLUME_MOUNT_PATH}/checkpoints/vi2en_mmbert_pilot_10k/checkpoint-8000",
+    config: str = "configs/vi2en_mmbert_length.json",
+    coverage_target: float = 0.97,
+    per_device_eval_batch_size: int = 128,
+    push_best: bool = False,
+    hub_model_id: str = "aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length",
+) -> dict[str, Any]:
+    """Calibrate dev buffer for a trained length-stage checkpoint and evaluate splits."""
+    _ensure_remote_sys_path()
+    volume.reload()
+    t_start = time.monotonic()
+
+    import transformers
+    from transformers.trainer_utils import get_last_checkpoint
+
+    from data.dd_data import (
+        DiscreteDiffusionDataArguments,
+        DiscreteDiffusionDataCollator,
+    )
+    from data.vi2en_mmbert import StreamingVi2EnMmBertDataset
+    from dd_generator import (
+        DiscreteDiffusionGenerator,
+        DiscreteDiffusionGeneratorArguments,
+    )
+    from model.dd_model import DiscreteDiffusionModelArguments
+    from model.syllable_length_predictor import verify_length_stage_wiring
+    from trainer.dd_trainer import (
+        DiscreteDiffusionTrainingArguments,
+        SyllableLengthTrainer,
+        compute_length_metrics,
+    )
+    from utils import load_model_tokenizer
+
+    _configure_cuda_math(enable_tf32=True)
+    config_path = _resolve_config_path(config)
+    parser = transformers.HfArgumentParser(
+        (
+            DiscreteDiffusionDataArguments,
+            DiscreteDiffusionModelArguments,
+            DiscreteDiffusionTrainingArguments,
+            DiscreteDiffusionGeneratorArguments,
+        )
+    )
+    data_args, model_args, train_args, gen_args = parser.parse_json_file(
+        json_file=config_path, allow_extra_keys=True
+    )
+
+    ckpt_path = Path(checkpoint_dir)
+    ckpt_root = (
+        ckpt_path.parent if ckpt_path.name.startswith("checkpoint-") else ckpt_path
+    )
+    if (
+        not (ckpt_path / "pytorch_model.bin").is_file()
+        and not (ckpt_path / "model.safetensors").is_file()
+    ):
+        last_ckpt = get_last_checkpoint(str(ckpt_path))
+        if last_ckpt is None:
+            raise FileNotFoundError(f"No weights found under '{checkpoint_dir}'.")
+        ckpt_path = Path(last_ckpt)
+
+    data_args.precomputed_data_dir = FULL_DATA_DIR
+    data_args.dev_streaming_size = None
+    data_args.val_streaming_size = 100000
+    data_args.cache_dir = f"{VOLUME_MOUNT_PATH}/hf_cache"
+    model_args.cache_dir = f"{VOLUME_MOUNT_PATH}/hf_cache"
+    model_args.dataset_type = data_args.dataset_type
+    model_args.audio_encoder_name = data_args.audio_encoder_name
+    model_args.train_length = False
+    model_args.load_audio_encoder = False
+    model_args.audio_hidden_size = 768
+    model_args.skip_legacy_length_head = True
+    model_args.length_mode = "syllable"
+
+    train_args.output_dir = str(ckpt_root)
+    train_args.length_training_stage = True
+    train_args.length_coverage_target = float(coverage_target)
+    train_args.per_device_eval_batch_size = int(per_device_eval_batch_size)
+    train_args.bf16 = True
+    train_args.bf16_full_eval = True
+    train_args.dataloader_num_workers = 4
+    train_args.dataloader_pin_memory = True
+    train_args.report_to = []
+
+    model, tokenizer = load_model_tokenizer(model_args, do_train=False)
+    state_dict = _load_raw_state_dict(ckpt_path)
+    if hasattr(model, "backbone_adapter") and model.backbone_adapter is not None:
+        model.backbone_adapter.fix_tied_weights_in_state_dict(
+            state_dict, prefix="model."
+        )
+    incompatible = model.load_state_dict(state_dict, strict=False)
+    if hasattr(model, "backbone_adapter") and model.backbone_adapter is not None:
+        model.backbone_adapter.tie_weights()
+    model.configure_length_training(True)
+    wiring = verify_length_stage_wiring(model, incompatible_keys=incompatible)
+
+    disk_check = _verify_saved_checkpoint_generator_matches(
+        ckpt_path, base_generator_checkpoint
+    )
+
+    dev_set = StreamingVi2EnMmBertDataset.load_dev_data(
+        data_args, tokenizer, model_args=model_args
+    )
+    _, val_set, _ = StreamingVi2EnMmBertDataset.load_data(
+        data_args,
+        tokenizer,
+        train=False,
+        valid=True,
+        test=False,
+        model_args=model_args,
+    )
+    if dev_set is None or val_set is None:
+        raise RuntimeError(f"Expected dev and validation splits in '{FULL_DATA_DIR}'.")
+
+    collator = DiscreteDiffusionDataCollator(
+        bos_id=tokenizer.bos_token_id,
+        eos_id=tokenizer.eos_token_id,
+        pad_id=tokenizer.pad_token_id,
+        audio_pad_multiple=int(getattr(data_args, "audio_pad_multiple", 1)),
+        text_pad_multiple=int(getattr(data_args, "text_pad_multiple", 1)),
+    )
+    generator = DiscreteDiffusionGenerator(gen_args, tokenizer=tokenizer)
+    trainer = SyllableLengthTrainer(
+        model=model,
+        args=train_args,
+        eval_dataset=dev_set,
+        generator=generator,
+        data_collator=collator,
+        tokenizer=tokenizer,
+        compute_metrics=compute_length_metrics,
+    )
+    if ckpt_path != ckpt_root:
+        trainer.state.best_model_checkpoint = str(ckpt_path)
+
+    calibration = trainer.calibrate_buffer(
+        dev_set, coverage_target=coverage_target, save_checkpoint=True
+    )
+    dev_metrics = trainer.evaluate_length_split(dev_set)
+    val_metrics = trainer.evaluate_length_split(val_set)
+
+    pushed_repo = None
+    if push_best:
+        pushed_repo = _push_length_checkpoint_to_hub(
+            best_ckpt=str(ckpt_path),
+            hub_model_id=hub_model_id,
+            ckpt_root=ckpt_root,
+        )
+
+    gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
+    elapsed_sec = time.monotonic() - t_start
+    est_cost_usd = (elapsed_sec / 3600.0) * hourly_usd
+    summary = {
+        "checkpoint_dir": str(ckpt_path),
+        "wiring": wiring,
+        "generator_disk_check": disk_check,
+        "calibration": calibration,
+        "dev_full_metrics": dev_metrics,
+        "validation_full_metrics": val_metrics,
+        "pushed_repo": pushed_repo,
+        "gpu": gpu_name,
+        "elapsed_seconds": round(elapsed_sec, 2),
+        "estimated_cost_usd": round(est_cost_usd, 4),
+    }
+    _write_json_atomic(
+        Path(f"{VOLUME_MOUNT_PATH}/logs/length_calibration_summary.json"), summary
+    )
+    volume.commit()
+    print(f"[calibrate_length] Summary:\n{json.dumps(summary, indent=2)}", flush=True)
+    return summary
 
 
 @app.local_entrypoint()
@@ -2335,21 +3061,30 @@ def main(
     max_steps: int | None = None,
     stop_after_steps: int | None = None,
     resume_from_checkpoint: str | None = None,
+    finetune_from_model: str | None = None,
+    checkpoint_dir: str = f"{VOLUME_MOUNT_PATH}/checkpoints/vi2en_mmbert_pilot_10k_length",
     per_device_train_batch_size: int | None = None,
     per_device_eval_batch_size: int | None = None,
     gradient_accumulation_steps: int | None = None,
     learning_rate: float | None = None,
     audio_lr_multiplier: float | None = None,
+    warmup_steps: float | None = None,
+    lr_scheduler_type: str | None = None,
     audio_pad_multiple: int | None = None,
     text_pad_multiple: int | None = None,
     eval_steps: int | None = None,
+    save_steps: int | None = None,
     val_samples: int | None = None,
+    dev_eval_samples: int | None = None,
     run_name: str | None = None,
     use_torch_compile: bool = True,
+    calibrate: bool | None = None,
+    coverage_target: float = 0.97,
     push_best: bool | None = None,
+    hub_model_id: str | None = None,
     max_runtime_hours: float | None = None,
     min_bleu_at_4k: float | None = None,
-    warmup_steps: int = 16,
+    warmup_steps_bench: int = 16,
     measure_steps: int = 16,
     effective_batch_size: int = 256,
     repo_id: str = "",
@@ -2361,8 +3096,9 @@ def main(
     iterations: int = 10,
     strategy: str = "reparam-uncond-deterministic-cosine",
     length_mode: str = "oracle",
+    length_beam: int = 1,
 ) -> None:
-    """Dispatch ``benchmark``, ``train``, or ``eval`` on the requested Modal GPU (``l40s`` or ``h100``)."""
+    """Dispatch ``benchmark``, ``train``, ``train-length``, ``calibrate-length``, or ``eval`` on Modal."""
     modal_gpu, hourly_usd = resolve_gpu_spec(gpu)
     print(f"[main] action={action} gpu={modal_gpu} (${hourly_usd:.2f}/hr)", flush=True)
 
@@ -2370,7 +3106,7 @@ def main(
         res = benchmark.with_options(gpu=modal_gpu).remote(
             config=config,
             mode=mode,
-            warmup_steps=warmup_steps,
+            warmup_steps=warmup_steps_bench,
             measure_steps=measure_steps,
             effective_batch_size=effective_batch_size,
         )
@@ -2399,6 +3135,62 @@ def main(
             min_bleu_at_4k=min_bleu_at_4k,
         )
         print(json.dumps(res, indent=2), flush=True)
+    elif action == "train-length":
+        length_cfg = (
+            "configs/vi2en_mmbert_length.json"
+            if config == "configs/vi2en_mmbert_prefix.json"
+            else config
+        )
+        res = train_length.with_options(gpu=modal_gpu).remote(
+            config=length_cfg,
+            smoke=smoke,
+            resume=resume,
+            finetune_from_model=finetune_from_model,
+            max_steps=max_steps,
+            eval_steps=eval_steps,
+            save_steps=save_steps,
+            per_device_train_batch_size=per_device_train_batch_size,
+            per_device_eval_batch_size=per_device_eval_batch_size,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            learning_rate=learning_rate,
+            warmup_steps=warmup_steps,
+            lr_scheduler_type=lr_scheduler_type,
+            dev_eval_samples=dev_eval_samples,
+            audio_pad_multiple=audio_pad_multiple,
+            text_pad_multiple=text_pad_multiple,
+            run_name=run_name,
+            calibrate=calibrate,
+            coverage_target=coverage_target,
+            push_best=push_best,
+            hub_model_id=hub_model_id,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+    elif action == "calibrate-length":
+        length_cfg = (
+            "configs/vi2en_mmbert_length.json"
+            if config == "configs/vi2en_mmbert_prefix.json"
+            else config
+        )
+        res = calibrate_length.with_options(gpu=modal_gpu).remote(
+            checkpoint_dir=checkpoint_dir,
+            base_generator_checkpoint=(
+                finetune_from_model
+                or f"{VOLUME_MOUNT_PATH}/checkpoints/vi2en_mmbert_pilot_10k/checkpoint-8000"
+            ),
+            config=length_cfg,
+            coverage_target=coverage_target,
+            per_device_eval_batch_size=(
+                per_device_eval_batch_size
+                if per_device_eval_batch_size is not None
+                else 128
+            ),
+            push_best=bool(push_best) if push_best is not None else False,
+            hub_model_id=(
+                hub_model_id
+                or "aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length"
+            ),
+        )
+        print(json.dumps(res, indent=2), flush=True)
     elif action == "eval":
         if not repo_id:
             raise ValueError("--repo-id is required when --action eval")
@@ -2412,9 +3204,10 @@ def main(
             iterations=iterations,
             strategy=strategy,
             length_mode=length_mode,
+            length_beam=length_beam,
         )
         print(json.dumps(res, indent=2), flush=True)
     else:
         raise ValueError(
-            f"Unsupported action='{action}'. Expected benchmark, train, or eval."
+            f"Unsupported action='{action}'. Expected benchmark, train, train-length, calibrate-length, or eval."
         )

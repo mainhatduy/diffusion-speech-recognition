@@ -208,3 +208,101 @@ Note: On items `#3`, `#11`, `#12`, and `#15`, both `v1` and `Pilot 10k` produce 
   - Prior pilot optimization, staging, audit, sweep, training, and pre-fix eval runs spent `$11.04` (`-$5.91` -> `-$16.95` credits).
   - Leading-token parity audit + post-fix H100 re-evaluations totaled **`$0.3051`** in GPU compute (`$0.0104` + `$0.0306` + `$0.2641`; billing credits moved from `-$16.84` to `-$17.42` including container/startup overhead), leaving **`~$12.58`** of the `$30` monthly Starter allowance unused.
 - **Projected cost for a clean single-pass 10k pilot (`bs=64, ga=4, pad=(32,16)`):** **`~$3.9–$4.8`** on `1x H100 80GB` (`~55–65 min` including compile, dataloading, and 10 evals) vs `~$3.1–$3.5` on `1x L40S` (`~95–105 min`).
+
+---
+
+## 8. Separate-Stage Syllable Length Predictor, Dev Calibration & Predicted-Length Evaluation
+
+Trained [`SyllableLengthPredictor`](../src/model/syllable_length_predictor.py) (`3,107,587` trainable params) on top of the strictly frozen `checkpoint-8000` generator (`67,057,230` frozen params, `load_audio_encoder=false`, `skip_legacy_length_head=true`) using `/vol/data/full/` (`741,672` train rows, `7,528` dev rows, `10,261` validation rows) on `1x NVIDIA H100 80GB HBM3`, calibrated the inference buffer on `dev`, pushed [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length), and evaluated end-to-end from raw audio.
+
+### 8.1 Smoke vs Optimized Full Length-Stage Training
+
+- **Wiring & Frozen-Generator Verification:** Zero unexpected or dropped generator keys on checkpoint load; `audio_encoder` skipped (`False`); SHA-256 checksums across all `140` in-memory generator parameters and `141` saved state-dict tensors matched `/vol/checkpoints/vi2en_mmbert_pilot_10k/checkpoint-8000` byte-for-byte before and after training.
+- **500-Step Smoke vs 6,000-Step Optimized Run (`1x H100`):**
+
+| Metric | 500-Step Smoke (`ap-vA8dXJhdt00XdqkiXTTlhi`) | Optimized Full Run (`ap-feWjvaf7cB8qiS8oncZpon`) |
+| --- | ---: | ---: |
+| Batch size / Grad accum | `64` / `1` | `256` / `1` |
+| Learning rate / Schedule | `3e-4` / cosine (`warmup=0.05`) | `5e-4` / cosine (`warmup=0.05`) |
+| Dataloader workers / Padding | `4` workers / `(32, 16)` | `6` workers / `(32, 16)` |
+| Total steps (samples seen) | `500` (`32,000` = `0.043` epochs) | `6,000` (`1,536,000` = `2.03` epochs) |
+| Train-step throughput | `15.47 ms/step` (`4,136.3 samples/s`) | `26.45 ms/step` (`9,679.1 samples/s`) |
+| Amortized throughput (incl. dataloading) | `713.3 samples/s` (`44.86s` train) | `1,349.8 samples/s` (`1,137.97s` train) |
+| Peak VRAM | `1.77 GB` | `4.63 GB` |
+| Best dev eval `syl_mae` (periodic cap) | `1.566` (`n=500`, step `500`) | **`0.8573`** (`n=1,500`, step `6,000`) |
+| Best dev eval `en_mae` (periodic cap) | `3.110` (`n=500`, step `500`) | **`2.7000`** (`n=1,500`, step `6,000`) |
+| Total wall runtime / GPU cost | `71.10s` / `$0.0847` | `1,216.04s` (`20.27 min`) / `$1.4491` |
+
+- **6,000-Step Periodic Dev Evaluation Curve (`n=1,500` dev subset, `checkpoint-6000` selected best by `en_mae`):**
+
+| Step | Train Loss | Eval Loss | Dev `syl_mae` | Dev `syl_exact` | Dev `syl_±1` | Dev `syl_±2` | Dev `en_mae` | Default Cov (`0.1, 2`) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 | `5.2601` | `4.6825` | `1.7407` | `22.53%` | `58.80%` | `79.40%` | `3.5593` | `60.40%` |
+| 1,000 | `5.6579` | `5.8339` | `2.0533` | `13.40%` | `43.20%` | `66.53%` | `4.3480` | `47.20%` |
+| 1,500 | `4.6612` | `5.0230` | `1.5300` | `21.67%` | `63.33%` | `83.00%` | `3.6407` | `60.87%` |
+| 2,000 | `4.5446` | `4.6315` | `1.2853` | `32.27%` | `70.67%` | `86.40%` | `2.9333` | `77.00%` |
+| 2,500 | `4.5978` | `4.9216` | `1.4560` | `25.60%` | `63.20%` | `83.27%` | `3.0253` | `72.00%` |
+| 3,000 | `4.0764` | `4.2221` | `1.1147` | `38.00%` | `76.07%` | `89.00%` | `2.8040` | `77.93%` |
+| 3,500 | `3.9721` | `4.1644` | `1.0247` | `34.67%` | `78.40%` | `92.07%` | `2.8673` | `72.87%` |
+| 4,000 | `4.2943` | `4.1681` | `0.9447` | `39.80%` | `79.93%` | `92.40%` | `2.8107` | `73.80%` |
+| 4,500 | `3.9979` | `4.3519` | `1.0240` | `38.00%` | `77.40%` | `90.93%` | `3.3333` | `60.33%` |
+| 5,000 | `3.8548` | `4.0966` | `0.8573` | `41.20%` | `83.07%` | `93.93%` | `2.7333` | `80.67%` |
+| 5,500 | `3.5465` | `4.1308` | `0.9393` | `40.27%` | `80.33%` | `92.07%` | `2.7740` | `73.27%` |
+| **6,000** | `4.0328` | **`4.0140`** | **`0.8573`** | **`43.00%`** | **`82.87%`** | **`93.33%`** | **`2.7000`** | `76.40%` |
+
+### 8.2 Dev-Split Buffer Calibration & Split Accuracy (`dev` vs `validation`)
+
+Calibrated strictly on `/vol/data/full/dev` (`7,528` rows) over `ratio in [0.00..0.50]` (step `0.05`) and `min in [0..8]` targeting `coverage >= 97.0%` (`canvas_len >= en_token_count + 1`). Saved `infer_buffer_ratio=0.20` and `infer_buffer_min=5` into `config.json` and `length_calibration.json` at `/vol/checkpoints/vi2en_mmbert_pilot_10k_length/` and pushed to [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length).
+
+| Split | Samples | `syl_mae` | `syl_exact` | `syl_±1` | `syl_±2` | `en_mae` | Raw Cov (`0.0, 1`) | Raw Waste | Default Cov (`0.1, 2`) | Default Waste | Calibrated Cov (`0.20, 5`) | Calibrated Waste |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Dev** (`data/dev`) | `7,528` | **`0.5628`** | `56.80%` | `91.67%` | `97.44%` | `2.5788` | `51.90%` | `-0.646` | `81.46%` | `+2.193` | **`97.34%`** | `+6.531` |
+| **Validation** (`data/validation`) | `10,261` | `2.4232` | `42.91%` | `71.08%` | `77.69%` | `3.8537` | `51.07%` | `-0.817` | `76.00%` | `+2.005` | `91.15%` | `+6.324` |
+
+> Note: On `validation`, `syl_exact_acc=42.91%` and `syl_acc_pm1=71.08%`, while the subset of misaligned audio-vs-transcript rows documented in Section 6 inflates validation `syl_mae` (`2.4232` vs `0.5628` on clean `dev`).
+
+### 8.3 End-to-End Raw-Audio Evaluation (`v1` vs Oracle vs Predicted-Length)
+
+Evaluated [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length) from raw audio (`load_audio_encoder=True`, Moonshine Streaming Medium, `iterations=10`, `strategy="reparam-uncond-deterministic-cosine"`, `length_mode="predicted"`, `batch_size=128`, `1x H100`):
+
+| Metric | `v1` (`n=100`, pred) | Pilot 10k (`n=100`, oracle) | Pilot 10k (`n=100`, pred, `beam=1`) | Pilot 10k (`n=100`, pred, `beam=3`) | Pilot 10k (`n=10,261`, oracle) | Pilot 10k (`n=10,261`, pred, `beam=1`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **BLEU-1 (norm)** | `38.02` | `40.17` | **`38.54`** | `38.52` | `37.32` | **`34.64`** |
+| **BLEU-2 (norm)** | `28.83` | `28.40` | **`27.47`** | `27.46` | `25.96` | **`23.53`** |
+| **BLEU-3 (norm)** | `22.51` | `21.18` | **`20.47`** | `20.48` | `18.99` | **`16.74`** |
+| **BLEU-4 (norm)** | `17.74` | `16.24` | **`15.42`** | `15.18` | `14.23` | **`12.16`** |
+| **BLEU-1 (raw)** | `28.67` | `42.37` | **`39.44`** | `39.79` | `39.86` | **`36.48`** |
+| **BLEU-2 (raw)** | `19.85` | `29.13` | **`27.58`** | `27.67` | `26.75` | **`23.79`** |
+| **BLEU-3 (raw)** | `13.99` | `21.61` | **`20.62`** | `20.56` | `19.36` | **`16.70`** |
+| **BLEU-4 (raw)** | `9.90` | `16.48` | **`15.69`** | `15.39` | `14.44` | **`12.04`** |
+| **chrF++ (norm)** | `40.07` | `35.79` | **`36.70`** | `36.04` | `33.60` | **`32.73`** |
+| **chrF++ (raw)** | `33.17` | `35.20` | **`35.94`** | `35.45` | `33.11` | **`32.19`** |
+| **Avg time / sample** | `0.097s` | `0.042s` | **`0.0238s`** | `0.0488s` | `0.018s` | **`0.0158s`** |
+| **RTF** | `0.0238` | `0.0103` | **`0.0058`** | `0.0120` | `0.0044` | **`0.0039`** |
+| **Speed (tok/s)** | `162.7` | `330.9` | **`669.2`** | `317.8` | `814.5` | **`1,023.6`** |
+| Mean pred / ref len | `15.81` / `N/A` | `13.87` / `14.24` | `15.93` / `14.24` | `15.50` / `14.24` | `14.34` / `14.63` | `16.14` / `14.63` |
+| Length ratio (pred/ref) | `N/A` | `0.974` | `1.119` | `1.088` | `0.981` | `1.104` |
+| **Canvas cut rate** | `N/A` | `0.000` | **`0.000`** | `0.000` | `0.000` | **`0.000`** |
+| **3-gram repeat rate** | `0.110` | `0.010` | **`0.000`** | `0.000` | `0.017` | **`0.015`** |
+| **Non-Latin rate** | `0.060` | `0.000` | **`0.000`** | `0.000` | `0.000` | **`0.000`** |
+
+**Key Takeaways:**
+1. **End-to-end predicted length matches or beats oracle on `chrF++` (`n=100`):** With `length_beam=1` and dev-calibrated buffer (`0.20, 5`), `Pilot 10k (predicted)` achieves **`36.70` chrF++ (norm)** / **`35.94` chrF++ (raw)** (exceeding `Pilot 10k (oracle)` by `+0.91` / `+0.74` and `v1` raw by `+2.77`), **`0.000` cut rate**, **`0.000` 3-gram repeat rate**, and **`15.42` BLEU-4 norm** / **`15.69` BLEU-4 raw** (`+5.79` over `v1`).
+2. **`length_beam=1` beats `length_beam=3`:** `beam=1` scores higher on both BLEU-4 (`15.42` vs `15.18`) and chrF++ (`36.70` vs `36.04`) while running **2.05x faster** (`0.0238s` vs `0.0488s`).
+3. **Full validation scale (`n=10,261`):** Achieves **`12.16` BLEU-4 (norm)**, **`32.73` chrF++ (norm)**, **`0.000` cut rate**, **`0.015` 3-gram repeat rate**, and **`1,023.6 tok/s`** (`0.0158 s/sample`, `RTF=0.0039`).
+
+### 8.4 Length-Stage Modal Compute Cost Breakdown (`nguyendangkhoa-dev`)
+
+| Phase / App ID | Hardware | Duration | Reported GPU Cost |
+| --- | --- | ---: | ---: |
+| **500-step length smoke** (`ap-vA8dXJhdt00XdqkiXTTlhi`) | 1x H100 (`$4.29/hr`) | `1.19 min` (`71.10s`) | `$0.0847` |
+| **6,000-step full length training + dev calibration + Hub push** (`ap-feWjvaf7cB8qiS8oncZpon`) | 1x H100 (`$4.29/hr`) | `20.27 min` (`1,216.04s`) | `$1.4491` |
+| **Eval: `n=100` predicted (`beam=1`)** (`ap-7OAOym2dAL3CbekmOjfbJH`) | 1x H100 (`$4.29/hr`) | `0.55 min` (`32.74s`) | `$0.0390` |
+| **Eval: `n=100` predicted (`beam=3`)** (`ap-HPmHNFZ8kZ1UGSJvvYS2wu`) | 1x H100 (`$4.29/hr`) | `0.62 min` (`37.33s`) | `$0.0445` |
+| **Eval: `n=10,261` predicted (`beam=1`)** (`ap-WPhrDDeH1iOraYrXu1LJqh`) | 1x H100 (`$4.29/hr`) | `3.85 min` (`231.04s`) | `$0.2753` |
+| **Sum of function GPU compute** | **1x H100** | **`26.47 min`** | **`$1.8926`** |
+
+- **Modal Billing Reconciliation (`modal billing summary --profile nguyendangkhoa-dev`):**
+  - Pre-task baseline: `credits = -$17.18` (`ephemeral_apps = $17.1816`), estimated remaining Starter credits `~$12.82` (of `$30` monthly Starter allowance).
+  - Post-task balance: `credits = -$19.60` (`ephemeral_apps = $19.6041`), **`billed_cost = $0.00`**.
+  - **Total Modal credits consumed for this entire task (incl. container/image/CPU startup overhead):** **`$2.42`** (well under the `$3.50` cap), leaving **`$10.40`** in remaining Starter credits.

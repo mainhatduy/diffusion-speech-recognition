@@ -464,6 +464,8 @@ def _build_canvases(
     length_beam: int,
     max_length: int,
     device: str,
+    audio_features: torch.Tensor | None = None,
+    audio_attention_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int], list[int]]:
     """Construct padded initial diffusion canvases and masks for a batch.
 
@@ -478,6 +480,9 @@ def _build_canvases(
         length_beam: Beam size when ``length_mode == "predicted"``.
         max_length: Maximum canvas length for ``"syllable"`` mode.
         device: Target PyTorch device string.
+        audio_features: Optional raw audio feature tensor ``[B, L]`` passed to
+            ``initialize_decode_samples`` for syllable length prediction.
+        audio_attention_mask: Optional raw audio attention mask ``[B, L]``.
 
     Returns:
         Tuple of ``(canvas, partial_mask, active_lengths, ref_token_lengths)``.
@@ -505,6 +510,8 @@ def _build_canvases(
             oracle_length=False,
             length_beam=length_beam,
             mbr=1,
+            audio_features=audio_features,
+            audio_attention_mask=audio_attention_mask,
         )
         canvas = init_state.output_tokens
         active_lengths = [
@@ -728,6 +735,8 @@ def run_evaluation(
             length_beam=length_beam,
             max_length=max_length,
             device=device,
+            audio_features=audio_values,
+            audio_attention_mask=audio_attention_mask,
         )
 
         # If length_beam > 1 in predicted mode, expand audio features to match.
@@ -1002,6 +1011,9 @@ def main() -> None:
             **vars(args),
             "resolved_device": device,
             "checkpoint_format": fmt_label,
+            "model_length_mode": getattr(config, "length_mode", "legacy"),
+            "infer_buffer_ratio": getattr(config, "infer_buffer_ratio", None),
+            "infer_buffer_min": getattr(config, "infer_buffer_min", None),
             "num_samples": len(details["refs"]),
         },
         "summary": {"english": summary},

@@ -53,6 +53,19 @@ decoder_out_t = namedtuple(
 )
 
 
+SUPPORTED_DECODING_STRATEGIES: tuple[str, ...] = (
+    "reparam-uncond-deterministic-cosine",
+    "reparam-uncond-deterministic-linear",
+    "reparam-cond-deterministic-cosine",
+    "reparam-cond-deterministic-linear",
+    "reparam-uncond-stochastic0.1-cosine",
+    "reparam-uncond-stochastic0.5-cosine",
+    "reparam-uncond-stochastic0.1-linear",
+    "cmlm",
+    "ar",
+)
+
+
 def topk_masking(scores, cutoff_len, stochastic=False, temp=1.0):
     """Select top-k lowest score tokens for masking.
 
@@ -892,6 +905,237 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             return self.remask_head(outputs).squeeze(-1)
         return self.backbone_adapter.lm_head(outputs)
 
+    def _resolve_argmax_and_temperature(
+        self,
+        *,
+        temperature: float,
+        argmax_decoding: bool | None,
+        temperature_annealing: bool,
+        prev_step: int,
+        max_step: float,
+    ) -> tuple[bool, float]:
+        """Resolve effective argmax flag and sampling temperature for a step."""
+        effective_argmax = (
+            bool(argmax_decoding)
+            if argmax_decoding is not None
+            else bool(getattr(self.config, "argmax_decoding", False))
+        )
+        effective_temp = float(temperature)
+        if (
+            temperature_annealing
+            and not effective_argmax
+            and math.isfinite(float(max_step))
+            and float(max_step) > 1.0
+        ):
+            frac = max(0.0, 1.0 - float(prev_step) / float(max_step - 1.0))
+            effective_temp = effective_temp * frac
+        if effective_temp <= 0.0:
+            effective_argmax = True
+        return effective_argmax, effective_temp
+
+    def _compute_confidence_scores(
+        self,
+        logits: torch.Tensor,
+        log_probs: torch.Tensor,
+        cur_scores: torch.Tensor,
+        criterion: str,
+    ) -> torch.Tensor:
+        """Compute per-position unmasking confidence scores.
+
+        Args:
+            logits: Raw model logits ``[B, L, V]`` (with ``mask_id`` masked to ``-inf``).
+            log_probs: Log-softmax probabilities ``[B, L, V]``.
+            cur_scores: Selected token log-probabilities ``[B, L]``.
+            criterion: One of ``"log_prob"``, ``"margin"``, or ``"neg_entropy"``.
+
+        Returns:
+            Confidence tensor ``[B, L]`` where larger values indicate higher certainty.
+        """
+        if criterion == "log_prob":
+            return cur_scores
+        probs = torch.softmax(logits.float(), dim=-1)
+        if criterion == "margin":
+            if probs.size(-1) < 2:
+                return probs[..., 0].to(cur_scores)
+            top2 = probs.topk(2, dim=-1).values
+            return (top2[..., 0] - top2[..., 1]).to(cur_scores)
+        if criterion == "neg_entropy":
+            safe_log_p = torch.where(
+                probs > 0, log_probs.float(), torch.zeros_like(probs)
+            )
+            return (probs * safe_log_p).sum(dim=-1).to(cur_scores)
+        raise ValueError(
+            f"Unsupported confidence_criterion='{criterion}'. "
+            "Expected 'log_prob', 'margin', or 'neg_entropy'."
+        )
+
+    def _apply_repetition_penalties(
+        self,
+        logits: torch.Tensor,
+        output_tokens: torch.Tensor,
+        non_fixed_sym_masks: torch.Tensor,
+        *,
+        adjacent_rep_penalty: float = 1.0,
+        ngram_rep_penalty: float = 1.0,
+        ngram_size: int = 2,
+    ) -> torch.Tensor:
+        """Apply soft adjacent and n-gram repetition penalties to decoding logits."""
+        adj_p = float(adjacent_rep_penalty)
+        ngram_p = float(ngram_rep_penalty)
+        if adj_p <= 1.0 and ngram_p <= 1.0:
+            return logits
+
+        penalized = logits.clone()
+        batch_size, seq_len = output_tokens.shape
+        is_content = (
+            non_fixed_sym_masks
+            & output_tokens.ne(self.mask_id)
+            & output_tokens.ne(self.pad_id)
+            & output_tokens.ne(self.bos_id)
+            & output_tokens.ne(self.eos_id)
+        )
+
+        if adj_p > 1.0 and seq_len > 1:
+            for shift, valid_slice, nbr_slice in (
+                (1, slice(1, seq_len), slice(0, seq_len - 1)),
+                (-1, slice(0, seq_len - 1), slice(1, seq_len)),
+            ):
+                nbr_valid = (
+                    is_content[:, nbr_slice] & non_fixed_sym_masks[:, valid_slice]
+                )
+                if shift == -1 and seq_len > 2:
+                    # Avoid double-penalizing when left and right neighbors are identical.
+                    both_same = torch.zeros_like(nbr_valid)
+                    both_same[:, 1:] = is_content[:, : seq_len - 2] & (
+                        output_tokens[:, : seq_len - 2] == output_tokens[:, 2:]
+                    )
+                    nbr_valid = nbr_valid & ~both_same
+                if nbr_valid.any():
+                    b_idx, p_idx = nbr_valid.nonzero(as_tuple=True)
+                    p_idx = p_idx + (1 if shift == 1 else 0)
+                    t_idx = output_tokens[b_idx, p_idx - shift]
+                    vals = penalized[b_idx, p_idx, t_idx]
+                    penalized[b_idx, p_idx, t_idx] = torch.where(
+                        vals > 0, vals / adj_p, vals * adj_p
+                    )
+
+        if ngram_p > 1.0 and ngram_size >= 2 and seq_len >= ngram_size:
+            n_prefix = int(ngram_size) - 1
+            toks_cpu = output_tokens.tolist()
+            content_cpu = is_content.tolist()
+            editable_cpu = non_fixed_sym_masks.tolist()
+            pen_b: list[int] = []
+            pen_p: list[int] = []
+            pen_t: list[int] = []
+            for b in range(batch_size):
+                row_toks = toks_cpu[b]
+                row_content = content_cpu[b]
+                row_editable = editable_cpu[b]
+                prefix_to_next: dict[tuple[int, ...], list[tuple[int, int]]] = {}
+                for start in range(seq_len - ngram_size + 1):
+                    end = start + ngram_size
+                    if all(row_content[k] for k in range(start, end)):
+                        pref = tuple(row_toks[start : end - 1])
+                        nxt = row_toks[end - 1]
+                        prefix_to_next.setdefault(pref, []).append((end - 1, nxt))
+                if not prefix_to_next:
+                    continue
+                for pos in range(n_prefix, seq_len):
+                    if not row_editable[pos]:
+                        continue
+                    if not all(row_content[k] for k in range(pos - n_prefix, pos)):
+                        continue
+                    pref = tuple(row_toks[pos - n_prefix : pos])
+                    matches = prefix_to_next.get(pref)
+                    if not matches:
+                        continue
+                    for tok_id in {nxt for occ_pos, nxt in matches if occ_pos != pos}:
+                        pen_b.append(b)
+                        pen_p.append(pos)
+                        pen_t.append(tok_id)
+            if pen_b:
+                b_t = torch.tensor(pen_b, dtype=torch.long, device=penalized.device)
+                p_t = torch.tensor(pen_p, dtype=torch.long, device=penalized.device)
+                t_t = torch.tensor(pen_t, dtype=torch.long, device=penalized.device)
+                vals = penalized[b_t, p_t, t_t]
+                penalized[b_t, p_t, t_t] = torch.where(
+                    vals > 0, vals / ngram_p, vals * ngram_p
+                )
+
+        return penalized
+
+    def _apply_adjacent_dedup(
+        self,
+        *,
+        output_tokens: torch.Tensor,
+        output_scores: torch.Tensor,
+        output_masks: torch.Tensor,
+        non_fixed_sym_masks: torch.Tensor,
+        logits: torch.Tensor,
+        log_probs: torch.Tensor,
+        is_final_step: bool,
+        dedup_prob_gap: float = 0.5,
+    ) -> None:
+        """Resolve adjacent duplicate content tokens by remasking or picking top-2."""
+        _, seq_len = output_tokens.shape
+        if seq_len < 2:
+            return
+        adj_dup = (
+            non_fixed_sym_masks[:, :-1]
+            & non_fixed_sym_masks[:, 1:]
+            & ~output_masks[:, :-1]
+            & ~output_masks[:, 1:]
+            & (output_tokens[:, :-1] == output_tokens[:, 1:])
+            & output_tokens[:, :-1].ne(self.mask_id)
+            & output_tokens[:, :-1].ne(self.pad_id)
+            & output_tokens[:, :-1].ne(self.bos_id)
+            & output_tokens[:, :-1].ne(self.eos_id)
+        )
+        if not adj_dup.any():
+            return
+
+        special_ids = {self.pad_id, self.bos_id, self.eos_id, self.mask_id}
+        probs = torch.softmax(logits.float(), dim=-1) if is_final_step else None
+        pairs = adj_dup.nonzero(as_tuple=False).tolist()
+        scores_cpu = output_scores.tolist()
+        tokens_cpu = output_tokens.tolist() if is_final_step else None
+
+        for b, j in pairs:
+            if output_masks[b, j].item() or output_masks[b, j + 1].item():
+                continue
+            score_left = scores_cpu[b][j]
+            score_right = scores_cpu[b][j + 1]
+            loser = j if score_left < score_right else j + 1
+
+            if not is_final_step:
+                output_tokens[b, loser] = self.mask_id
+                output_scores[b, loser] = -math.inf
+                output_masks[b, loser] = True
+            else:
+                assert probs is not None and tokens_cpu is not None
+                tok = tokens_cpu[b][j]
+                cand_probs = probs[b, loser].clone()
+                for sid in special_ids:
+                    if sid is not None and 0 <= sid < cand_probs.size(0):
+                        cand_probs[sid] = -1.0
+                cand_probs[tok] = -1.0
+                if loser > 0:
+                    left_nbr = tokens_cpu[b][loser - 1]
+                    if left_nbr not in special_ids:
+                        cand_probs[left_nbr] = -1.0
+                if loser + 1 < seq_len:
+                    right_nbr = tokens_cpu[b][loser + 1]
+                    if right_nbr not in special_ids:
+                        cand_probs[right_nbr] = -1.0
+
+                alt_tok = int(cand_probs.argmax().item())
+                alt_prob = float(cand_probs[alt_tok].item())
+                cur_prob = float(probs[b, loser, tok].item())
+                if alt_prob >= 0.0 and (cur_prob - alt_prob) <= float(dedup_prob_gap):
+                    output_tokens[b, loser] = alt_tok
+                    tokens_cpu[b][loser] = alt_tok
+                    output_scores[b, loser] = float(log_probs[b, loser, alt_tok].item())
+
     def _reparam_decoding(
         self,
         output_tokens,
@@ -904,6 +1148,7 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         t,
         max_step,
         noise,
+        selection_scores=None,
     ):
         _, condition, topk_mode, schedule = decoding_strategy.split("-")
 
@@ -917,7 +1162,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         cutoff_len = (
             non_special_sym_mask.sum(1, keepdim=True).type_as(output_scores) * rate
         ).long()
-        _scores_for_topk = cur_scores.masked_fill(~non_special_sym_mask, 1000.0)
+        cutoff_len = cutoff_len.clamp(min=0, max=max(0, output_tokens.size(-1) - 1))
+        score_source = cur_scores if selection_scores is None else selection_scores
+        _scores_for_topk = score_source.masked_fill(~non_special_sym_mask, 1000.0)
 
         if topk_mode.startswith("stochastic"):
             noise_scale = float(topk_mode.replace("stochastic", ""))
@@ -968,18 +1215,47 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         audio_attention_mask=None,
         precomputed_audio_embeds=None,
         precomputed_audio_mask=None,
+        *,
+        confidence_criterion: str = "log_prob",
+        argmax_decoding: bool | None = None,
+        temperature_annealing: bool = False,
+        remask_ratio: float = 0.0,
+        dedup_adjacent: bool = False,
+        dedup_prob_gap: float = 0.5,
+        adjacent_rep_penalty: float = 1.0,
+        ngram_rep_penalty: float = 1.0,
+        ngram_size: int = 2,
     ):
         """Execute a single diffusion denoising step.
+
+        Supported ``strategy`` values include ``"reparam-<cond|uncond>-<deterministic|stochasticX>-<cosine|linear>"``,
+        ``"cmlm"``, and ``"ar"``.
 
         Args:
             decoder_out: Current decoder state namedtuple.
             partial_masks: Mask of context/prefix tokens.
-            temperature: Sampling temperature.
+            temperature: Sampling temperature (when ``argmax_decoding`` is False).
             strategy: Reparameterization / scheduling strategy.
             audio_features: Audio features for conditioning.
             audio_attention_mask: Audio attention mask.
             precomputed_audio_embeds: Precomputed audio embeddings.
             precomputed_audio_mask: Precomputed audio attention mask.
+            confidence_criterion: Unmasking confidence ranking criterion:
+                ``"log_prob"`` (default), ``"margin"`` (``top1_prob - top2_prob``),
+                or ``"neg_entropy"``.
+            argmax_decoding: Optional override for ``config.argmax_decoding``.
+            temperature_annealing: Linearly anneal sampling temperature across steps.
+            remask_ratio: Optional fraction of unmasked tokens to actively re-mask
+                at intermediate steps (ReMDM-style refinement).
+            dedup_adjacent: Re-mask lower-confidence adjacent duplicate tokens during
+                intermediate steps and resolve collisions on the final step.
+            dedup_prob_gap: Maximum ``top1_prob - alt_prob`` gap allowed when
+                replacing a colliding duplicate token on the final step.
+            adjacent_rep_penalty: Multiplicative penalty (>1.0) applied to logits
+                matching already-unmasked immediate neighbors.
+            ngram_rep_penalty: Multiplicative penalty (>1.0) applied to logits
+                that would repeat an already-unmasked n-gram.
+            ngram_size: N-gram order for ``ngram_rep_penalty`` (default 2).
 
         Returns:
             Updated decoder state namedtuple.
@@ -1014,36 +1290,46 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         )
 
         logits[..., self.mask_id] = -math.inf
+        logits = self._apply_repetition_penalties(
+            logits,
+            output_tokens,
+            decoder_out.non_fixed_sym_masks,
+            adjacent_rep_penalty=adjacent_rep_penalty,
+            ngram_rep_penalty=ngram_rep_penalty,
+            ngram_size=ngram_size,
+        )
         scores = torch.log_softmax(logits, dim=-1)
+        use_argmax, eff_temp = self._resolve_argmax_and_temperature(
+            temperature=temperature,
+            argmax_decoding=argmax_decoding,
+            temperature_annealing=temperature_annealing,
+            prev_step=prev_step,
+            max_step=max_step,
+        )
 
         if strategy == "cmlm":
-            # get the mask
-            # <bos>, <eos> are ignored in this case since
-            # they are not equal to unk.
             output_masks = output_tokens.eq(self.mask_id)
-            unmask_prob = 1 / (max_step - prev_step)
-            # where to unmask
+            unmask_prob = 1 / max(1, max_step - prev_step)
             changes = (
                 torch.rand(output_tokens.shape, device=output_tokens.device)
                 < unmask_prob
             )
-            # don't unmask somewhere already unmasked
             changes = torch.bitwise_and(changes, output_masks)
 
-            if getattr(self.config, "argmax_decoding", False):
-                output_scores, new_tokens = scores.max(-1)
+            if use_argmax:
+                step_scores, new_tokens = scores.max(-1)
             else:
-                # Assuming dists is imported or available, otherwise use torch.multinomial or similar
-                # But let's stick to what was in generator if possible, or implement simple sampling
-                # The generator used: dists.Categorical(logits=scores / temperature).sample()
-                # We need to import dists or use torch.distributions
                 import torch.distributions as dists
 
-                new_tokens = dists.Categorical(logits=scores / temperature).sample()
-                output_scores = torch.gather(
+                new_tokens = dists.Categorical(logits=scores / eff_temp).sample()
+                step_scores = torch.gather(
                     scores, -1, new_tokens.unsqueeze(-1)
                 ).squeeze(-1)
             output_tokens[changes] = new_tokens[changes]
+            output_scores[changes] = step_scores[changes].to(output_scores)
+            output_masks = (
+                output_tokens.eq(self.mask_id) & decoder_out.non_fixed_sym_masks
+            )
         elif strategy == "ar":
             output_masks = output_tokens.eq(self.mask_id)
             unmask_indices = (
@@ -1056,29 +1342,35 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 .expand(output_tokens.shape)
                 .to(output_masks.device)
             )
-            if getattr(self.config, "argmax_decoding", False):
-                output_scores, new_tokens = scores.max(-1)
+            if use_argmax:
+                step_scores, new_tokens = scores.max(-1)
             else:
                 import torch.distributions as dists
 
-                new_tokens = dists.Categorical(logits=scores / temperature).sample()
-                output_scores = torch.gather(
+                new_tokens = dists.Categorical(logits=scores / eff_temp).sample()
+                step_scores = torch.gather(
                     scores, -1, new_tokens.unsqueeze(-1)
                 ).squeeze(-1)
-            output_tokens[unmask_indices[:, None] == indices] = new_tokens[
-                unmask_indices[:, None] == indices
-            ]
+            pick = unmask_indices[:, None] == indices
+            output_tokens[pick] = new_tokens[pick]
+            output_scores[pick] = step_scores[pick].to(output_scores)
+            output_masks = (
+                output_tokens.eq(self.mask_id) & decoder_out.non_fixed_sym_masks
+            )
         else:
-            if getattr(self.config, "argmax_decoding", False):
+            if use_argmax:
                 cur_scores, cur_tokens = scores.max(-1)
             else:
                 import torch.distributions as dists
 
-                cur_tokens = dists.Categorical(logits=scores / temperature).sample()
+                cur_tokens = dists.Categorical(logits=scores / eff_temp).sample()
                 cur_scores = torch.gather(scores, -1, cur_tokens.unsqueeze(-1)).squeeze(
                     -1
                 )
             cur_scores = cur_scores.to(output_scores)
+            selection_scores = self._compute_confidence_scores(
+                logits, scores, cur_scores, confidence_criterion
+            )
 
             output_masks = self._reparam_decoding(
                 output_tokens=output_tokens,
@@ -1091,7 +1383,42 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 t=cur_step,
                 max_step=max_step,
                 noise=self.mask_id,
+                selection_scores=selection_scores,
             )
+
+            is_final_step = cur_step >= max_step
+            if remask_ratio > 0.0 and not is_final_step:
+                unmasked_content = (
+                    ~output_masks
+                    & decoder_out.non_fixed_sym_masks
+                    & output_tokens.ne(self.pad_id)
+                    & output_tokens.ne(self.bos_id)
+                )
+                for b in range(output_tokens.size(0)):
+                    pos_idx = unmasked_content[b].nonzero(as_tuple=True)[0]
+                    n_unmasked = int(pos_idx.numel())
+                    if n_unmasked <= 1:
+                        continue
+                    n_remask = min(
+                        n_unmasked - 1, max(1, round(remask_ratio * n_unmasked))
+                    )
+                    low_order = selection_scores[b, pos_idx].argsort()[:n_remask]
+                    remask_pos = pos_idx[low_order]
+                    output_tokens[b, remask_pos] = self.mask_id
+                    output_scores[b, remask_pos] = -math.inf
+                    output_masks[b, remask_pos] = True
+
+            if dedup_adjacent:
+                self._apply_adjacent_dedup(
+                    output_tokens=output_tokens,
+                    output_scores=output_scores,
+                    output_masks=output_masks,
+                    non_fixed_sym_masks=decoder_out.non_fixed_sym_masks,
+                    logits=logits,
+                    log_probs=scores,
+                    is_final_step=is_final_step,
+                    dedup_prob_gap=dedup_prob_gap,
+                )
 
         history = (
             ([] if decoder_out.history is None else decoder_out.history)
@@ -1106,6 +1433,161 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             output_scores=output_scores,
             output_masks=output_masks,
             history=history,
+        )
+
+    @torch.no_grad()
+    def polish_decode_state(
+        self,
+        decoder_out,
+        partial_masks,
+        *,
+        polish_steps: int = 1,
+        polish_ratio: float = 0.15,
+        temperature: float = 1.0,
+        argmax_decoding: bool | None = None,
+        dedup_adjacent: bool = False,
+        dedup_prob_gap: float = 0.5,
+        adjacent_rep_penalty: float = 1.0,
+        ngram_rep_penalty: float = 1.0,
+        ngram_size: int = 2,
+        audio_features=None,
+        audio_attention_mask=None,
+        precomputed_audio_embeds=None,
+        precomputed_audio_mask=None,
+    ):
+        """Run low-confidence polish refinement passes on an unmasked canvas.
+
+        Each pass scores all active generated tokens in full bidirectional
+        context, re-masks the lowest-confidence fraction (plus any adjacent
+        duplicate losers when ``dedup_adjacent=True``), and re-predicts those
+        masked positions.
+        """
+        steps = max(0, int(polish_steps))
+        if steps == 0:
+            return decoder_out
+
+        output_tokens = decoder_out.output_tokens.clone()
+        output_scores = decoder_out.output_scores.clone()
+        non_fixed = decoder_out.non_fixed_sym_masks
+        use_buffer = self._is_train_buffer_enabled()
+        attention_mask = (partial_masks | non_fixed).int() if use_buffer else None
+        use_argmax, eff_temp = self._resolve_argmax_and_temperature(
+            temperature=temperature,
+            argmax_decoding=argmax_decoding,
+            temperature_annealing=False,
+            prev_step=0,
+            max_step=1,
+        )
+
+        for p_idx in range(steps):
+            score_logits = self.forward(
+                output_tokens,
+                partial_masks,
+                attention_mask=attention_mask,
+                audio_features=audio_features,
+                audio_attention_mask=audio_attention_mask,
+                precomputed_audio_embeds=precomputed_audio_embeds,
+                precomputed_audio_mask=precomputed_audio_mask,
+            )
+            score_logits[..., self.mask_id] = -math.inf
+            full_log_probs = torch.log_softmax(score_logits.float(), dim=-1)
+            cur_tok_logprob = full_log_probs.gather(
+                -1, output_tokens.unsqueeze(-1)
+            ).squeeze(-1)
+
+            remask_mask = torch.zeros_like(output_tokens, dtype=torch.bool)
+            for b in range(output_tokens.size(0)):
+                eligible = (
+                    non_fixed[b]
+                    & output_tokens[b].ne(self.pad_id)
+                    & output_tokens[b].ne(self.bos_id)
+                )
+                eos_pos = (eligible & output_tokens[b].eq(self.eos_id)).nonzero(
+                    as_tuple=True
+                )[0]
+                if len(eos_pos) > 0:
+                    first_eos = int(eos_pos[0].item())
+                    eligible = eligible & (
+                        torch.arange(output_tokens.size(1), device=output_tokens.device)
+                        <= first_eos
+                    )
+                elig_idx = eligible.nonzero(as_tuple=True)[0]
+                if elig_idx.numel() == 0:
+                    continue
+                k = max(1, math.ceil(float(polish_ratio) * int(elig_idx.numel())))
+                k = min(k, int(elig_idx.numel()))
+                low_idx = cur_tok_logprob[b, elig_idx].argsort()[:k]
+                remask_mask[b, elig_idx[low_idx]] = True
+
+                if dedup_adjacent:
+                    special_ids = {self.pad_id, self.bos_id, self.eos_id, self.mask_id}
+                    for j in range(output_tokens.size(1) - 1):
+                        if not (eligible[j] and eligible[j + 1]):
+                            continue
+                        tok = int(output_tokens[b, j].item())
+                        if tok not in special_ids and tok == int(
+                            output_tokens[b, j + 1].item()
+                        ):
+                            loser = (
+                                j
+                                if float(cur_tok_logprob[b, j].item())
+                                < float(cur_tok_logprob[b, j + 1].item())
+                                else j + 1
+                            )
+                            remask_mask[b, loser] = True
+
+            if not remask_mask.any():
+                break
+
+            masked_canvas = output_tokens.masked_fill(remask_mask, self.mask_id)
+            refill_logits = self.forward(
+                masked_canvas,
+                partial_masks,
+                attention_mask=attention_mask,
+                audio_features=audio_features,
+                audio_attention_mask=audio_attention_mask,
+                precomputed_audio_embeds=precomputed_audio_embeds,
+                precomputed_audio_mask=precomputed_audio_mask,
+            )
+            refill_logits[..., self.mask_id] = -math.inf
+            refill_logits = self._apply_repetition_penalties(
+                refill_logits,
+                masked_canvas,
+                non_fixed,
+                adjacent_rep_penalty=adjacent_rep_penalty,
+                ngram_rep_penalty=ngram_rep_penalty,
+                ngram_size=ngram_size,
+            )
+            refill_scores = torch.log_softmax(refill_logits, dim=-1)
+            if use_argmax:
+                new_scores, new_tokens = refill_scores.max(-1)
+            else:
+                import torch.distributions as dists
+
+                new_tokens = dists.Categorical(logits=refill_scores / eff_temp).sample()
+                new_scores = torch.gather(
+                    refill_scores, -1, new_tokens.unsqueeze(-1)
+                ).squeeze(-1)
+
+            output_tokens[remask_mask] = new_tokens[remask_mask]
+            output_scores[remask_mask] = new_scores[remask_mask].to(output_scores)
+
+            if dedup_adjacent and p_idx == steps - 1:
+                self._apply_adjacent_dedup(
+                    output_tokens=output_tokens,
+                    output_scores=output_scores,
+                    output_masks=torch.zeros_like(remask_mask),
+                    non_fixed_sym_masks=non_fixed,
+                    logits=refill_logits,
+                    log_probs=refill_scores,
+                    is_final_step=True,
+                    dedup_prob_gap=dedup_prob_gap,
+                )
+
+        return decoder_out._replace(
+            output_tokens=output_tokens,
+            output_scores=output_scores,
+            output_masks=output_tokens.eq(self.mask_id) & non_fixed,
         )
 
     @torch.no_grad()
@@ -1319,6 +1801,18 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         if return_history:
             prev_decoder_out = prev_decoder_out._replace(history=[])
 
+        confidence_criterion = str(kwargs.get("confidence_criterion", "log_prob"))
+        argmax_decoding = kwargs.get("argmax_decoding")
+        temperature_annealing = bool(kwargs.get("temperature_annealing", False))
+        remask_ratio = float(kwargs.get("remask_ratio", 0.0))
+        dedup_adjacent = bool(kwargs.get("dedup_adjacent", False))
+        dedup_prob_gap = float(kwargs.get("dedup_prob_gap", 0.5))
+        adjacent_rep_penalty = float(kwargs.get("adjacent_rep_penalty", 1.0))
+        ngram_rep_penalty = float(kwargs.get("ngram_rep_penalty", 1.0))
+        ngram_size = int(kwargs.get("ngram_size", 2))
+        polish_steps = int(kwargs.get("polish_steps", 0))
+        polish_ratio = float(kwargs.get("polish_ratio", 0.15))
+
         for step in range(max_iterations):
             prev_decoder_out = self.denoise_step(
                 prev_decoder_out,
@@ -1329,6 +1823,15 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 audio_attention_mask=audio_attention_mask,
                 precomputed_audio_embeds=precomputed_audio_embeds,
                 precomputed_audio_mask=precomputed_audio_mask,
+                confidence_criterion=confidence_criterion,
+                argmax_decoding=argmax_decoding,
+                temperature_annealing=temperature_annealing,
+                remask_ratio=remask_ratio,
+                dedup_adjacent=dedup_adjacent,
+                dedup_prob_gap=dedup_prob_gap,
+                adjacent_rep_penalty=adjacent_rep_penalty,
+                ngram_rep_penalty=ngram_rep_penalty,
+                ngram_size=ngram_size,
             )
             if (
                 self.remask_head is not None
@@ -1336,6 +1839,25 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 and not prev_decoder_out.output_masks.any()
             ):
                 break
+
+        if polish_steps > 0 and self.remask_head is None:
+            prev_decoder_out = self.polish_decode_state(
+                prev_decoder_out,
+                partial_masks,
+                polish_steps=polish_steps,
+                polish_ratio=polish_ratio,
+                temperature=temperature,
+                argmax_decoding=argmax_decoding,
+                dedup_adjacent=dedup_adjacent,
+                dedup_prob_gap=dedup_prob_gap,
+                adjacent_rep_penalty=adjacent_rep_penalty,
+                ngram_rep_penalty=ngram_rep_penalty,
+                ngram_size=ngram_size,
+                audio_features=audio_features,
+                audio_attention_mask=audio_attention_mask,
+                precomputed_audio_embeds=precomputed_audio_embeds,
+                precomputed_audio_mask=precomputed_audio_mask,
+            )
 
         # Finalize: cut at the first EOS or PAD in generated positions
         def finalized_hypos(tokens, scores, partial_mask, history=None):

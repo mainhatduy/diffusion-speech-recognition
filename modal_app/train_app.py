@@ -46,6 +46,8 @@ DEFAULT_HUB_MODEL_ID = "aiai-laboratory/diffusion-vi2en-mmbert"
 VOLUME_MOUNT_PATH = "/vol"
 SMOKE_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/smoke"
 FULL_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/full"
+FLEURS_CACHE_DIR = f"{VOLUME_MOUNT_PATH}/data/fleurs_vi2en"
+FLEURS_EVAL_DIR = f"{VOLUME_MOUNT_PATH}/eval/fleurs_decoding"
 REMOTE_APP_DIR = "/app"
 L40S_HOURLY_USD = 1.99
 H100_HOURLY_USD = 4.29
@@ -2214,6 +2216,47 @@ def train(
 
 @app.function(
     image=image,
+    timeout=1800,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def stage_fleurs_vi2en(
+    splits: tuple[str, ...] = ("validation", "test"),
+    cache_dir: str = FLEURS_CACHE_DIR,
+    output_dir: str = FLEURS_EVAL_DIR,
+    force_rebuild: bool = False,
+) -> dict[str, Any]:
+    """Download, align, verify, and cache ``google/fleurs`` vi-to-en splits on Volume."""
+    _ensure_remote_sys_path()
+    volume.reload()
+    t_start = time.monotonic()
+
+    eval_mod = _load_script_module("scripts/model-manager/eval_vi2en.py", "eval_vi2en")
+    all_stats: dict[str, Any] = {}
+    for split in splits:
+        rows, stats = eval_mod.load_fleurs_vi2en_split(
+            split, cache_dir=cache_dir, force_rebuild=force_rebuild
+        )
+        all_stats[split] = stats
+        print(
+            f"[stage_fleurs_vi2en] split={split} retained={len(rows)} "
+            f"unique_ids={stats.get('retained_unique_ids')} "
+            f"dur_mean={stats.get('audio_duration_mean_sec', 0.0):.2f}s",
+            flush=True,
+        )
+
+    payload = {
+        "cache_dir": cache_dir,
+        "splits": all_stats,
+        "elapsed_seconds": round(time.monotonic() - t_start, 2),
+    }
+    _write_json_atomic(Path(output_dir) / "fleurs_dataset_stats.json", payload)
+    volume.commit()
+    return payload
+
+
+@app.function(
+    image=image,
     gpu="L40S",
     timeout=3600,
     volumes={VOLUME_MOUNT_PATH: volume},
@@ -2233,17 +2276,21 @@ def eval_checkpoint(
     max_length: int = 64,
     seed: int = 42,
     warmup_batches: int = 1,
+    fleurs_cache_dir: str = FLEURS_CACHE_DIR,
+    cache_audio_embeds: bool = False,
+    decoding_kwargs_json: str = "",
 ) -> dict[str, Any]:
     """Run ``scripts/model-manager/eval_vi2en.py`` on 1x L40S and persist JSON to Volume."""
     _ensure_remote_sys_path()
     volume.reload()
     t_start = time.monotonic()
 
-    from datasets import load_dataset
     from transformers import Wav2Vec2FeatureExtractor
 
     eval_mod = _load_script_module("scripts/model-manager/eval_vi2en.py", "eval_vi2en")
     eval_mod.set_seed(seed)
+
+    extra_kwargs = json.loads(decoding_kwargs_json) if decoding_kwargs_json else {}
 
     model, tokenizer, config, is_pruned = eval_mod.load_model_and_tokenizer(
         repo_id, "cuda"
@@ -2254,13 +2301,16 @@ def eval_checkpoint(
     )
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(audio_encoder_name)
 
-    ds = load_dataset(dataset_id)[split]
-    total_samples = len(ds)
-    effective_limit = total_samples if limit <= 0 else min(limit, total_samples)
-    rows = [ds[i] for i in range(effective_limit)]
+    rows, dataset_stats = eval_mod.load_eval_rows(
+        dataset_id,
+        split,
+        limit=limit,
+        fleurs_cache_dir=fleurs_cache_dir,
+    )
     print(
-        f"[eval_checkpoint] Evaluating {repo_id} ({fmt_label}) on {effective_limit}/{total_samples} samples "
-        f"(batch_size={batch_size}, iterations={iterations}, length_mode={length_mode})...",
+        f"[eval_checkpoint] Evaluating {repo_id} ({fmt_label}) on {len(rows)} samples "
+        f"(dataset={dataset_id}, split={split}, bs={batch_size}, iter={iterations}, "
+        f"length_mode={length_mode}, extra={extra_kwargs})...",
         flush=True,
     )
 
@@ -2278,6 +2328,18 @@ def eval_checkpoint(
         max_length=max_length,
         warmup_batches=warmup_batches,
         show_progress=False,
+        cache_audio_embeds=cache_audio_embeds,
+        **extra_kwargs,
+    )
+    length_predictor_stats = eval_mod.evaluate_syllable_length_on_rows(
+        model=model,
+        tokenizer=tokenizer,
+        feature_extractor=feature_extractor,
+        rows=rows,
+        device="cuda",
+        batch_size=max(1, min(64, batch_size)),
+        infer_buffer_ratio=extra_kwargs.get("infer_buffer_ratio"),
+        infer_buffer_min=extra_kwargs.get("infer_buffer_min"),
     )
 
     gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
@@ -2297,14 +2359,22 @@ def eval_checkpoint(
             "max_length": max_length,
             "seed": seed,
             "warmup_batches": warmup_batches,
+            "cache_audio_embeds": cache_audio_embeds,
+            **extra_kwargs,
             "resolved_device": "cuda",
             "gpu": gpu_name,
             "checkpoint_format": fmt_label,
             "model_length_mode": getattr(config, "length_mode", "legacy"),
-            "infer_buffer_ratio": getattr(config, "infer_buffer_ratio", None),
-            "infer_buffer_min": getattr(config, "infer_buffer_min", None),
+            "infer_buffer_ratio": extra_kwargs.get(
+                "infer_buffer_ratio", getattr(config, "infer_buffer_ratio", None)
+            ),
+            "infer_buffer_min": extra_kwargs.get(
+                "infer_buffer_min", getattr(config, "infer_buffer_min", None)
+            ),
             "num_samples": len(details["refs"]),
         },
+        "dataset_stats": dataset_stats,
+        "length_predictor": length_predictor_stats,
         "summary": {"english": summary},
         "details": {"english": details},
         "elapsed_seconds": round(elapsed_sec, 2),
@@ -2322,12 +2392,268 @@ def eval_checkpoint(
         "gpu": gpu_name,
         "hourly_usd": hourly_usd,
         "model_length_mode": getattr(config, "length_mode", "legacy"),
-        "infer_buffer_ratio": getattr(config, "infer_buffer_ratio", None),
-        "infer_buffer_min": getattr(config, "infer_buffer_min", None),
+        "infer_buffer_ratio": payload["config"]["infer_buffer_ratio"],
+        "infer_buffer_min": payload["config"]["infer_buffer_min"],
+        "length_predictor": length_predictor_stats,
         "summary": summary,
         "elapsed_seconds": round(elapsed_sec, 2),
         "estimated_cost_usd": round(est_cost_usd, 4),
     }
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    timeout=3600,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def fleurs_decoding_sweep(
+    repo_id: str,
+    configs_json: str,
+    dataset_id: str = "google/fleurs",
+    split: str = "validation",
+    limit: int = -1,
+    batch_size: int = 64,
+    cache_dir: str = FLEURS_CACHE_DIR,
+    output_dir: str = FLEURS_EVAL_DIR,
+    sweep_name: str = "fleurs_val_sweep",
+    seed: int = 42,
+    warmup_batches: int = 1,
+    skip_existing: bool = True,
+    measure_bs1_latency: bool = False,
+    bs1_limit: int = 50,
+    bs1_warmup: int = 5,
+) -> dict[str, Any]:
+    """Run multiple decoding configurations in one warm L40S container."""
+    _ensure_remote_sys_path()
+    volume.reload()
+    t_sweep_start = time.monotonic()
+
+    from transformers import Wav2Vec2FeatureExtractor
+
+    eval_mod = _load_script_module("scripts/model-manager/eval_vi2en.py", "eval_vi2en")
+    configs: list[dict[str, Any]] = json.loads(configs_json)
+
+    rows, dataset_stats = eval_mod.load_eval_rows(
+        dataset_id,
+        split,
+        limit=limit,
+        fleurs_cache_dir=cache_dir,
+    )
+    print(
+        f"[fleurs_decoding_sweep] Loaded {len(rows)} rows (dataset={dataset_id}, split={split})",
+        flush=True,
+    )
+
+    model, tokenizer, config, is_pruned = eval_mod.load_model_and_tokenizer(
+        repo_id, "cuda"
+    )
+    fmt_label = "pruned/mmBERT" if is_pruned else "legacy/v1"
+    audio_encoder_name = getattr(
+        config, "audio_encoder_name", "UsefulSensors/moonshine-streaming-medium"
+    )
+    feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(audio_encoder_name)
+    gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    length_stats = eval_mod.evaluate_syllable_length_on_rows(
+        model=model,
+        tokenizer=tokenizer,
+        feature_extractor=feature_extractor,
+        rows=rows,
+        device="cuda",
+        batch_size=min(64, batch_size),
+    )
+    if length_stats is not None:
+        _write_json_atomic(
+            out_root / f"length_predictor_{split}.json",
+            {
+                "repo_id": repo_id,
+                "split": split,
+                "dataset_stats": dataset_stats,
+                "length_predictor": length_stats,
+            },
+        )
+        volume.commit()
+        print(
+            f"[fleurs_decoding_sweep] Length predictor ({split}): {json.dumps(length_stats)}",
+            flush=True,
+        )
+
+    results_list: list[dict[str, Any]] = []
+    for idx, cfg_item in enumerate(configs):
+        cfg = dict(cfg_item)
+        name = str(cfg.pop("name"))
+        run_path = out_root / f"{name}.json"
+        bs1_path = out_root / f"{name}_bs1.json"
+
+        eval_mod.set_seed(int(cfg.pop("seed", seed)))
+        run_bs = int(cfg.pop("batch_size", batch_size))
+        run_limit = int(cfg.pop("limit", -1))
+        run_warmup = int(cfg.pop("warmup_batches", warmup_batches))
+        run_rows = rows[:run_limit] if run_limit > 0 else rows
+        if skip_existing and run_path.is_file():
+            existing = json.loads(run_path.read_text(encoding="utf-8"))
+            if existing.get("config", {}).get("num_samples") == len(run_rows):
+                entry = {
+                    "name": name,
+                    "output_json": str(run_path),
+                    "config": existing.get("config", {}),
+                    "summary": existing.get("summary", {}).get("english", {}),
+                    "elapsed_seconds": existing.get("elapsed_seconds", 0.0),
+                    "estimated_cost_usd": existing.get("estimated_cost_usd", 0.0),
+                    "cached": True,
+                }
+                if measure_bs1_latency and bs1_path.is_file():
+                    bs1_data = json.loads(bs1_path.read_text(encoding="utf-8"))
+                    entry["bs1_latency"] = bs1_data.get("summary", {})
+                results_list.append(entry)
+                print(
+                    f"[{idx + 1}/{len(configs)}] {name} (cached): "
+                    f"B4={entry['summary'].get('bleu-4', 0.0):.2f} "
+                    f"chrF++={entry['summary'].get('chrf++', 0.0):.2f}",
+                    flush=True,
+                )
+                continue
+
+        t_run = time.monotonic()
+        summary, details = eval_mod.run_evaluation(
+            model=model,
+            tokenizer=tokenizer,
+            feature_extractor=feature_extractor,
+            rows=run_rows,
+            device="cuda",
+            batch_size=run_bs,
+            warmup_batches=run_warmup,
+            show_progress=False,
+            **cfg,
+        )
+        run_elapsed = time.monotonic() - t_run
+        run_cost = (run_elapsed / 3600.0) * hourly_usd
+
+        payload = {
+            "name": name,
+            "config": {
+                "repo_id": repo_id,
+                "dataset_id": dataset_id,
+                "split": split,
+                "batch_size": run_bs,
+                "warmup_batches": run_warmup,
+                **cfg,
+                "resolved_device": "cuda",
+                "gpu": gpu_name,
+                "checkpoint_format": fmt_label,
+                "model_length_mode": getattr(config, "length_mode", "legacy"),
+                "infer_buffer_ratio": cfg.get(
+                    "infer_buffer_ratio", getattr(config, "infer_buffer_ratio", None)
+                ),
+                "infer_buffer_min": cfg.get(
+                    "infer_buffer_min", getattr(config, "infer_buffer_min", None)
+                ),
+                "num_samples": len(details["refs"]),
+            },
+            "summary": {"english": summary},
+            "details": {"english": details},
+            "elapsed_seconds": round(run_elapsed, 2),
+            "hourly_usd": hourly_usd,
+            "estimated_cost_usd": round(run_cost, 4),
+        }
+        _write_json_atomic(run_path, payload)
+
+        bs1_summary = None
+        if measure_bs1_latency and cfg.get("length_mode") != "oracle":
+            bs1_rows = run_rows[: min(len(run_rows), int(bs1_limit))]
+            bs1_cfg = dict(cfg)
+            bs1_cfg["cache_audio_embeds"] = True
+            eval_mod.set_seed(seed)
+            t_bs1 = time.monotonic()
+            bs1_sum, bs1_det = eval_mod.run_evaluation(
+                model=model,
+                tokenizer=tokenizer,
+                feature_extractor=feature_extractor,
+                rows=bs1_rows,
+                device="cuda",
+                batch_size=1,
+                warmup_batches=int(bs1_warmup),
+                show_progress=False,
+                **bs1_cfg,
+            )
+            bs1_elapsed = time.monotonic() - t_bs1
+            bs1_summary = {
+                "num_samples": len(bs1_rows),
+                "warmup_samples": int(bs1_warmup),
+                "avg_ms": round(bs1_sum["avg_time_per_sample_sec"] * 1000.0, 2),
+                "p50_ms": round(bs1_sum["latency_p50_ms"], 2),
+                "p95_ms": round(bs1_sum["latency_p95_ms"], 2),
+                "rtf": round(bs1_sum["rtf"], 4),
+                "elapsed_seconds": round(bs1_elapsed, 2),
+            }
+            _write_json_atomic(
+                bs1_path,
+                {
+                    "name": f"{name}_bs1",
+                    "config": payload["config"],
+                    "summary": bs1_summary,
+                    "times_sec": bs1_det["times"],
+                },
+            )
+
+        volume.commit()
+        entry = {
+            "name": name,
+            "output_json": str(run_path),
+            "config": payload["config"],
+            "summary": summary,
+            "bs1_latency": bs1_summary,
+            "elapsed_seconds": round(run_elapsed, 2),
+            "estimated_cost_usd": round(run_cost, 4),
+            "cached": False,
+        }
+        results_list.append(entry)
+        print(
+            f"[{idx + 1}/{len(configs)}] {name}: "
+            f"B4={summary['bleu-4']:.2f} (raw={summary['bleu-4-raw']:.2f}) "
+            f"chrF++={summary['chrf++']:.2f} "
+            f"adj1={summary['repeat_1gram_adj_rate']:.3f} "
+            f"2g={summary['repeat_2gram_rate']:.3f} "
+            f"3g={summary['repeat_3gram_rate']:.3f} "
+            f"cut={summary['cut_rate']:.3f} "
+            f"tok/s={summary['tokens_per_sec']:.1f} "
+            f"({run_elapsed:.1f}s, ${run_cost:.4f})"
+            + (
+                f" | bs1 p50={bs1_summary['p50_ms']:.1f}ms p95={bs1_summary['p95_ms']:.1f}ms"
+                if bs1_summary
+                else ""
+            ),
+            flush=True,
+        )
+
+    total_elapsed = time.monotonic() - t_sweep_start
+    total_cost = (total_elapsed / 3600.0) * hourly_usd
+    sweep_summary = {
+        "sweep_name": sweep_name,
+        "repo_id": repo_id,
+        "dataset_id": dataset_id,
+        "split": split,
+        "gpu": gpu_name,
+        "hourly_usd": hourly_usd,
+        "dataset_stats": dataset_stats,
+        "length_predictor": length_stats,
+        "results": results_list,
+        "total_elapsed_seconds": round(total_elapsed, 2),
+        "total_estimated_cost_usd": round(total_cost, 4),
+    }
+    _write_json_atomic(out_root / f"{sweep_name}_summary.json", sweep_summary)
+    volume.commit()
+    print(
+        f"[fleurs_decoding_sweep] Completed {len(results_list)} runs on {gpu_name} "
+        f"in {total_elapsed:.2f}s (${total_cost:.4f}).",
+        flush=True,
+    )
+    return sweep_summary
 
 
 def _load_raw_state_dict(ckpt_dir: str | Path) -> dict[str, Any]:
@@ -3097,8 +3423,15 @@ def main(
     strategy: str = "reparam-uncond-deterministic-cosine",
     length_mode: str = "oracle",
     length_beam: int = 1,
+    fleurs_cache_dir: str = FLEURS_CACHE_DIR,
+    cache_audio_embeds: bool = False,
+    decoding_kwargs_json: str = "",
+    sweep_configs: str = "",
+    sweep_name: str = "fleurs_val_sweep",
+    skip_existing: bool = True,
+    measure_bs1_latency: bool = False,
 ) -> None:
-    """Dispatch ``benchmark``, ``train``, ``train-length``, ``calibrate-length``, or ``eval`` on Modal."""
+    """Dispatch Modal actions (train, eval, stage-fleurs, fleurs-sweep, etc.)."""
     modal_gpu, hourly_usd = resolve_gpu_spec(gpu)
     print(f"[main] action={action} gpu={modal_gpu} (${hourly_usd:.2f}/hr)", flush=True)
 
@@ -3191,6 +3524,33 @@ def main(
             ),
         )
         print(json.dumps(res, indent=2), flush=True)
+    elif action == "stage-fleurs":
+        res = stage_fleurs_vi2en.remote(cache_dir=fleurs_cache_dir)
+        print(json.dumps(res, indent=2), flush=True)
+    elif action == "fleurs-sweep":
+        if not repo_id:
+            raise ValueError("--repo-id is required when --action fleurs-sweep")
+        if not sweep_configs:
+            raise ValueError("--sweep-configs is required when --action fleurs-sweep")
+        cfg_path = Path(sweep_configs)
+        raw_configs = (
+            cfg_path.read_text(encoding="utf-8")
+            if cfg_path.is_file()
+            else sweep_configs
+        )
+        res = fleurs_decoding_sweep.with_options(gpu=modal_gpu).remote(
+            repo_id=repo_id,
+            configs_json=raw_configs,
+            dataset_id=dataset_id,
+            split=split,
+            limit=limit,
+            batch_size=batch_size,
+            cache_dir=fleurs_cache_dir,
+            sweep_name=sweep_name,
+            skip_existing=skip_existing,
+            measure_bs1_latency=measure_bs1_latency,
+        )
+        print(json.dumps(res, indent=2), flush=True)
     elif action == "eval":
         if not repo_id:
             raise ValueError("--repo-id is required when --action eval")
@@ -3205,9 +3565,12 @@ def main(
             strategy=strategy,
             length_mode=length_mode,
             length_beam=length_beam,
+            fleurs_cache_dir=fleurs_cache_dir,
+            cache_audio_embeds=cache_audio_embeds,
+            decoding_kwargs_json=decoding_kwargs_json,
         )
         print(json.dumps(res, indent=2), flush=True)
     else:
         raise ValueError(
-            f"Unsupported action='{action}'. Expected benchmark, train, train-length, calibrate-length, or eval."
+            f"Unsupported action='{action}'. Expected benchmark, train, train-length, calibrate-length, stage-fleurs, fleurs-sweep, or eval."
         )

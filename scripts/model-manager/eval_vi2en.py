@@ -15,14 +15,17 @@ import re
 import sys
 import time
 import unicodedata
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import sacrebleu
 import torch
 from datasets import load_dataset
-from huggingface_hub import hf_hub_download
+from huggingface_hub import HfFileSystem, hf_hub_download
 from safetensors.torch import load_file
 from tqdm import tqdm
 from transformers import AutoTokenizer, Wav2Vec2FeatureExtractor
@@ -40,10 +43,17 @@ from eval_val import load_audio_from_bytes
 from model.configuration_dlm import DiscreteDiffusionConfig
 from model.modeling_dlm import DiscreteDiffusionModel, decoder_out_t
 from model.pruned_tokenizer import VOCAB_MAP_FILENAME, PrunedTokenizer
+from model.syllable_length_predictor import (
+    compute_canvas_length,
+    resolve_infer_buffer_params,
+)
 
 DEFAULT_REPO_ID = "aiai-laboratory/diffusion-speech-translation-from-vi-v1"
 DEFAULT_DATASET_ID = "aiai-laboratory/vietspeech-validation-translated"
+FLEURS_REPO_ID = "google/fleurs"
+FLEURS_PARQUET_REVISION = "refs/convert/parquet"
 ENGLISH_TASK_TOKEN = "<vi_en>"
+_ADJ_REPEAT_TOKEN_RE = re.compile(r"\w+(?:['\u2019]\w+)*|[,;:!?]")
 
 
 def set_seed(seed: int) -> None:
@@ -152,6 +162,57 @@ def compute_repeat_rate(hyps: list[str], n: int = 3) -> float:
         return 0.0
     count = sum(1 for hyp in hyps if has_repeated_ngram(hyp, n=n))
     return count / len(hyps)
+
+
+def has_adjacent_repeat(text: str) -> bool:
+    """Return True if ``text`` has adjacent duplicate words or punctuation.
+
+    Catches adjacent repeated words (e.g., ``"and and"``, ``"the the"``,
+    ``"eat eat;"``) as well as repeated punctuation tokens such as ``",,"``.
+
+    Args:
+        text: Output text string.
+
+    Returns:
+        True when at least one adjacent token collision is present.
+    """
+    if not text:
+        return False
+    tokens = _ADJ_REPEAT_TOKEN_RE.findall(text.lower())
+    return any(tokens[idx] == tokens[idx + 1] for idx in range(len(tokens) - 1))
+
+
+def compute_adjacent_repeat_rate(hyps: list[str]) -> float:
+    """Compute the fraction of outputs containing adjacent 1-gram repeats.
+
+    Args:
+        hyps: List of hypothesis strings.
+
+    Returns:
+        Fraction in [0.0, 1.0]. Returns 0.0 for an empty input list.
+    """
+    if not hyps:
+        return 0.0
+    count = sum(1 for hyp in hyps if has_adjacent_repeat(hyp))
+    return count / len(hyps)
+
+
+def count_vi_syllables(text: str) -> int:
+    """Count Vietnamese syllables by normalizing NFC, stripping punctuation, and splitting.
+
+    Args:
+        text: Vietnamese transcript string.
+
+    Returns:
+        Number of whitespace-delimited syllables.
+    """
+    if not text:
+        return 0
+    normalized = unicodedata.normalize("NFC", text).lower()
+    cleaned = "".join(
+        " " if unicodedata.category(ch).startswith("P") else ch for ch in normalized
+    )
+    return len([part for part in cleaned.split() if part])
 
 
 def has_non_latin_char(text: str) -> bool:
@@ -274,6 +335,8 @@ def compute_metrics(
         "bleu-4-raw": raw_bleu["bleu-4"],
         "chrf++": chrfpp,
         "chrf++-raw": chrfpp_raw,
+        "repeat_1gram_adj_rate": compute_adjacent_repeat_rate(hyps),
+        "repeat_2gram_rate": compute_repeat_rate(hyps, n=2),
         "repeat_3gram_rate": compute_repeat_rate(hyps, n=3),
         "non_latin_rate": compute_non_latin_rate(hyps),
     }
@@ -294,6 +357,8 @@ def compute_metrics(
     if timed_times:
         total_time = float(sum(timed_times))
         avg_time = float(np.mean(timed_times))
+        p50_ms = float(np.percentile(timed_times, 50) * 1000.0)
+        p95_ms = float(np.percentile(timed_times, 95) * 1000.0)
         total_audio = float(sum(timed_audio_durations or []))
         rtf = (total_time / total_audio) if total_audio > 0 else 0.0
         total_tok = (
@@ -302,17 +367,356 @@ def compute_metrics(
         tokens_per_sec = (total_tok / total_time) if total_time > 0 else 0.0
     else:
         avg_time = 0.0
+        p50_ms = 0.0
+        p95_ms = 0.0
         rtf = 0.0
         tokens_per_sec = 0.0
 
     metrics.update(
         {
             "avg_time_per_sample_sec": avg_time,
+            "latency_p50_ms": p50_ms,
+            "latency_p95_ms": p95_ms,
             "rtf": rtf,
             "tokens_per_sec": tokens_per_sec,
         }
     )
     return metrics
+
+
+def _extract_fleurs_text(row: dict[str, Any]) -> str:
+    """Return canonical non-empty text from a FLEURS row."""
+    raw = str(row.get("raw_transcription") or "").strip()
+    if raw:
+        return raw
+    return str(row.get("transcription") or "").strip()
+
+
+def align_fleurs_vi2en_records(
+    vi_rows: Iterable[dict[str, Any]],
+    en_rows: Iterable[dict[str, Any]],
+    *,
+    split: str = "validation",
+    decode_audio: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deduplicate English FLEURS utterances by sentence ID and join Vietnamese audio.
+
+    Args:
+        vi_rows: Iterable of ``vi_vn`` rows with ``id``, ``audio``, and text.
+        en_rows: Iterable of ``en_us`` rows with ``id`` and text.
+        split: Split name recorded in verification statistics.
+        decode_audio: When True, decode every audio clip to verify integrity and
+            measure exact duration in seconds.
+
+    Returns:
+        Tuple of ``(aligned_rows, verification_stats)``.
+    """
+    en_by_id: dict[int, str] = {}
+    total_en_utterances = 0
+    en_conflicting_ids: set[int] = set()
+    for row in en_rows:
+        total_en_utterances += 1
+        utt_id = row.get("id")
+        if utt_id is None:
+            continue
+        utt_id_int = int(utt_id)
+        text = _extract_fleurs_text(row)
+        if not text:
+            continue
+        existing = en_by_id.get(utt_id_int)
+        if existing is None:
+            en_by_id[utt_id_int] = text
+        elif existing != text:
+            en_conflicting_ids.add(utt_id_int)
+
+    aligned: list[dict[str, Any]] = []
+    total_vi_utterances = 0
+    vi_ids: set[int] = set()
+    retained_ids: set[int] = set()
+    empty_audio_rows = 0
+    empty_text_rows = 0
+    unmatched_rows = 0
+    durations: list[float] = []
+
+    for row in vi_rows:
+        total_vi_utterances += 1
+        utt_id = row.get("id")
+        if utt_id is None:
+            unmatched_rows += 1
+            continue
+        utt_id_int = int(utt_id)
+        vi_ids.add(utt_id_int)
+
+        en_text = en_by_id.get(utt_id_int, "")
+        if not en_text:
+            unmatched_rows += 1
+            continue
+
+        vi_text = _extract_fleurs_text(row)
+        if not vi_text:
+            empty_text_rows += 1
+            continue
+
+        raw_audio = row.get("audio")
+        if not isinstance(raw_audio, dict):
+            empty_audio_rows += 1
+            continue
+
+        audio_bytes = raw_audio.get("bytes")
+        audio_arr = raw_audio.get("array")
+        if audio_bytes is not None and len(audio_bytes) > 0:
+            if decode_audio:
+                try:
+                    waveform = load_audio_from_bytes(audio_bytes, target_sr=16000)
+                except Exception:  # noqa: BLE001
+                    empty_audio_rows += 1
+                    continue
+                if waveform.size == 0 or not np.isfinite(waveform).all():
+                    empty_audio_rows += 1
+                    continue
+                dur_sec = float(len(waveform) / 16000.0)
+            else:
+                num_samples = row.get("num_samples")
+                dur_sec = float(num_samples) / 16000.0 if num_samples else 0.0
+            stored_audio: dict[str, Any] = {
+                "bytes": bytes(audio_bytes),
+                "path": str(
+                    raw_audio.get("path") or row.get("path") or f"{utt_id_int}.wav"
+                ),
+            }
+        elif audio_arr is not None:
+            arr_np = np.asarray(audio_arr, dtype=np.float32)
+            if arr_np.size == 0 or not np.isfinite(arr_np).all():
+                empty_audio_rows += 1
+                continue
+            dur_sec = float(arr_np.shape[0] / 16000.0)
+            stored_audio = {"array": arr_np}
+        else:
+            empty_audio_rows += 1
+            continue
+
+        retained_ids.add(utt_id_int)
+        durations.append(dur_sec)
+        aligned.append(
+            {
+                "id": utt_id_int,
+                "audio": stored_audio,
+                "vietnamese": vi_text,
+                "english": en_text,
+                "duration_sec": round(dur_sec, 4),
+                "vi_syllable_count": count_vi_syllables(vi_text),
+            }
+        )
+
+    matched_rate_retained = 1.0 if aligned else 0.0
+    matched_rate_vi = (
+        len(aligned) / total_vi_utterances if total_vi_utterances > 0 else 0.0
+    )
+    stats: dict[str, Any] = {
+        "split": split,
+        "total_vi_utterances": total_vi_utterances,
+        "total_en_utterances": total_en_utterances,
+        "unique_vi_ids": len(vi_ids),
+        "unique_en_ids": len(en_by_id),
+        "retained_utterances": len(aligned),
+        "retained_unique_ids": len(retained_ids),
+        "matched_rate_of_retained": matched_rate_retained,
+        "matched_rate_of_vi": matched_rate_vi,
+        "empty_audio_rows": empty_audio_rows,
+        "empty_text_rows": empty_text_rows,
+        "unmatched_rows": unmatched_rows,
+        "en_conflicting_id_count": len(en_conflicting_ids),
+        "audio_duration_min_sec": float(min(durations)) if durations else 0.0,
+        "audio_duration_mean_sec": float(np.mean(durations)) if durations else 0.0,
+        "audio_duration_max_sec": float(max(durations)) if durations else 0.0,
+        "audio_duration_total_sec": float(sum(durations)) if durations else 0.0,
+        "spot_check_samples": [
+            {
+                "id": r["id"],
+                "vietnamese": r["vietnamese"],
+                "english": r["english"],
+                "duration_sec": r["duration_sec"],
+            }
+            for r in aligned[:5]
+        ],
+    }
+    return aligned, stats
+
+
+def _read_fleurs_parquet_rows(
+    *,
+    repo_id: str,
+    lang: str,
+    split: str,
+    columns: list[str],
+    revision: str,
+) -> list[dict[str, Any]]:
+    """Read FLEURS split columns from Hugging Face Parquet conversion revision."""
+    rel_path = f"{lang}/{split}/0000.parquet"
+    hf_fs_path = f"datasets/{repo_id}@{revision}/{rel_path}"
+    try:
+        fs = HfFileSystem()
+        with fs.open(hf_fs_path, "rb") as f:
+            table = pq.read_table(f, columns=columns)
+    except Exception:  # noqa: BLE001
+        local_parquet = hf_hub_download(
+            repo_id=repo_id,
+            filename=rel_path,
+            repo_type="dataset",
+            revision=revision,
+        )
+        table = pq.read_table(local_parquet, columns=columns)
+    return table.to_pylist()
+
+
+def _write_fleurs_cache(
+    cache_path: Path,
+    stats_path: Path,
+    rows: list[dict[str, Any]],
+    stats: dict[str, Any],
+) -> None:
+    """Atomically write aligned FLEURS rows and verification stats to disk."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    audio_struct_type = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
+    schema = pa.schema(
+        [
+            ("id", pa.int32()),
+            ("audio", audio_struct_type),
+            ("vietnamese", pa.string()),
+            ("english", pa.string()),
+            ("duration_sec", pa.float32()),
+            ("vi_syllable_count", pa.int32()),
+        ]
+    )
+    table = pa.Table.from_pylist(rows, schema=schema)
+    tmp_parquet = cache_path.with_suffix(".parquet.tmp")
+    pq.write_table(table, tmp_parquet)
+    tmp_parquet.replace(cache_path)
+
+    tmp_stats = stats_path.with_suffix(".json.tmp")
+    tmp_stats.write_text(
+        json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    tmp_stats.replace(stats_path)
+
+
+def load_fleurs_vi2en_split(
+    split: str,
+    *,
+    cache_dir: str | Path | None = None,
+    repo_id: str = FLEURS_REPO_ID,
+    revision: str = FLEURS_PARQUET_REVISION,
+    force_rebuild: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load, align, verify, and optionally cache a Google FLEURS vi-to-en split.
+
+    Args:
+        split: Split name (``"validation"`` or ``"test"``).
+        cache_dir: Optional directory for cached ``{split}.parquet`` and
+            ``{split}_stats.json``.
+        repo_id: Hugging Face dataset repository ID (default ``"google/fleurs"``).
+        revision: Parquet revision on Hugging Face Hub.
+        force_rebuild: Rebuild cache even if ``{split}.parquet`` already exists.
+
+    Returns:
+        Tuple of ``(aligned_rows, verification_stats)``.
+    """
+    cache_root = Path(cache_dir) if cache_dir is not None else None
+    if cache_root is not None:
+        cache_path = cache_root / f"{split}.parquet"
+        stats_path = cache_root / f"{split}_stats.json"
+        if cache_path.is_file() and not force_rebuild:
+            rows = pq.read_table(cache_path).to_pylist()
+            if stats_path.is_file():
+                stats = json.loads(stats_path.read_text(encoding="utf-8"))
+            else:
+                durations = [float(r.get("duration_sec", 0.0)) for r in rows]
+                stats = {
+                    "split": split,
+                    "retained_utterances": len(rows),
+                    "retained_unique_ids": len({int(r["id"]) for r in rows}),
+                    "matched_rate_of_retained": 1.0 if rows else 0.0,
+                    "empty_audio_rows": 0,
+                    "empty_text_rows": 0,
+                    "audio_duration_min_sec": float(min(durations))
+                    if durations
+                    else 0.0,
+                    "audio_duration_mean_sec": float(np.mean(durations))
+                    if durations
+                    else 0.0,
+                    "audio_duration_max_sec": float(max(durations))
+                    if durations
+                    else 0.0,
+                }
+            return rows, stats
+
+    en_rows = _read_fleurs_parquet_rows(
+        repo_id=repo_id,
+        lang="en_us",
+        split=split,
+        columns=["id", "raw_transcription", "transcription"],
+        revision=revision,
+    )
+    vi_rows = _read_fleurs_parquet_rows(
+        repo_id=repo_id,
+        lang="vi_vn",
+        split=split,
+        columns=[
+            "id",
+            "audio",
+            "raw_transcription",
+            "transcription",
+            "num_samples",
+            "path",
+        ],
+        revision=revision,
+    )
+    aligned, stats = align_fleurs_vi2en_records(
+        vi_rows, en_rows, split=split, decode_audio=True
+    )
+    if cache_root is not None:
+        _write_fleurs_cache(
+            cache_root / f"{split}.parquet",
+            cache_root / f"{split}_stats.json",
+            aligned,
+            stats,
+        )
+    return aligned, stats
+
+
+def load_eval_rows(
+    dataset_id: str,
+    split: str,
+    *,
+    limit: int = -1,
+    fleurs_cache_dir: str | Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Load evaluation rows from cached Parquet, ``google/fleurs``, or HF Hub.
+
+    Args:
+        dataset_id: Dataset repo ID (e.g. ``"google/fleurs"``) or local directory
+            containing ``{split}.parquet``.
+        split: Split name (``"validation"`` or ``"test"``).
+        limit: Maximum number of rows to return (``<= 0`` returns all rows).
+        fleurs_cache_dir: Optional cache directory for aligned FLEURS splits.
+
+    Returns:
+        Tuple of ``(rows, optional_dataset_stats)``.
+    """
+    local_dir = Path(dataset_id)
+    if local_dir.is_dir() and (local_dir / f"{split}.parquet").is_file():
+        rows, stats = load_fleurs_vi2en_split(split, cache_dir=local_dir)
+    elif dataset_id in (FLEURS_REPO_ID, "fleurs", "fleurs_vi2en"):
+        rows, stats = load_fleurs_vi2en_split(split, cache_dir=fleurs_cache_dir)
+    else:
+        ds = load_dataset(dataset_id)[split]
+        total = len(ds)
+        eff_limit = total if limit <= 0 else min(limit, total)
+        return [ds[i] for i in range(eff_limit)], None
+
+    if limit > 0:
+        rows = rows[: min(limit, len(rows))]
+    return rows, stats
 
 
 def _resolve_file(repo_id: str, filename: str) -> str:
@@ -466,6 +870,11 @@ def _build_canvases(
     device: str,
     audio_features: torch.Tensor | None = None,
     audio_attention_mask: torch.Tensor | None = None,
+    precomputed_audio_embeds: torch.Tensor | None = None,
+    precomputed_audio_mask: torch.Tensor | None = None,
+    mbr: int = 1,
+    infer_buffer_ratio: float | None = None,
+    infer_buffer_min: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int], list[int]]:
     """Construct padded initial diffusion canvases and masks for a batch.
 
@@ -483,6 +892,11 @@ def _build_canvases(
         audio_features: Optional raw audio feature tensor ``[B, L]`` passed to
             ``initialize_decode_samples`` for syllable length prediction.
         audio_attention_mask: Optional raw audio attention mask ``[B, L]``.
+        precomputed_audio_embeds: Optional precomputed audio encoder states.
+        precomputed_audio_mask: Optional precomputed audio frame mask.
+        mbr: Minimum Bayes Risk sample multiplicity per beam.
+        infer_buffer_ratio: Optional override for multiplicative buffer ratio.
+        infer_buffer_min: Optional override for additive minimum buffer slots.
 
     Returns:
         Tuple of ``(canvas, partial_mask, active_lengths, ref_token_lengths)``.
@@ -492,6 +906,7 @@ def _build_canvases(
     mask_id = tokenizer.mask_token_id
     pad_id = tokenizer.pad_token_id
     use_buffer = model._is_train_buffer_enabled()
+    mbr_count = max(1, int(mbr))
 
     ref_token_lengths = [
         len(tokenizer.encode(row["english"].strip(), add_special_tokens=False))
@@ -509,24 +924,30 @@ def _build_canvases(
             prefix_masks,
             oracle_length=False,
             length_beam=length_beam,
-            mbr=1,
+            mbr=mbr_count,
             audio_features=audio_features,
             audio_attention_mask=audio_attention_mask,
+            precomputed_audio_embeds=precomputed_audio_embeds,
+            precomputed_audio_mask=precomputed_audio_mask,
+            infer_buffer_ratio=infer_buffer_ratio,
+            infer_buffer_min=infer_buffer_min,
         )
         canvas = init_state.output_tokens
         active_lengths = [
             int((canvas[i].ne(pad_id) | partial_mask[i]).sum().item())
             for i in range(canvas.size(0))
         ]
-        # Replicate ref_token_lengths across length_beam candidates.
+        # Replicate ref_token_lengths across length_beam * mbr candidates.
         expanded_refs: list[int] = []
+        repeat_factor = max(1, int(length_beam)) * mbr_count
         for ref_len in ref_token_lengths:
-            expanded_refs.extend([ref_len] * length_beam)
+            expanded_refs.extend([ref_len] * repeat_factor)
         return canvas, partial_mask, active_lengths, expanded_refs
 
     sequences: list[torch.Tensor] = []
     prefix_lengths: list[int] = []
     active_lengths = []
+    expanded_refs = []
     for idx, ref_len in enumerate(ref_token_lengths):
         if length_mode == "oracle":
             given_len = max(1, ref_len)
@@ -536,14 +957,30 @@ def _build_canvases(
             raise ValueError(f"Unsupported length_mode: {length_mode}")
 
         if use_buffer:
-            buf_len = model._compute_buffer_length(given_len)
-            seq = prefix + [mask_id] * (given_len + buf_len)
+            if infer_buffer_ratio is not None or infer_buffer_min is not None:
+                ratio, buf_min, max_tgt = resolve_infer_buffer_params(
+                    model,
+                    infer_buffer_ratio=infer_buffer_ratio,
+                    infer_buffer_min=infer_buffer_min,
+                )
+                total_len = compute_canvas_length(
+                    given_len,
+                    infer_buffer_ratio=ratio,
+                    infer_buffer_min=buf_min,
+                    max_target_len=max_tgt,
+                )
+                seq = prefix + [mask_id] * total_len
+            else:
+                buf_len = model._compute_buffer_length(given_len)
+                seq = prefix + [mask_id] * (given_len + buf_len)
         else:
             seq = prefix + [mask_id] * given_len + [eos_id]
 
-        sequences.append(torch.tensor(seq, dtype=torch.long))
-        prefix_lengths.append(len(prefix))
-        active_lengths.append(len(seq))
+        for _ in range(mbr_count):
+            sequences.append(torch.tensor(seq, dtype=torch.long))
+            prefix_lengths.append(len(prefix))
+            active_lengths.append(len(seq))
+            expanded_refs.append(ref_len)
 
     canvas = torch.nn.utils.rnn.pad_sequence(
         sequences, batch_first=True, padding_value=pad_id
@@ -557,7 +994,91 @@ def _build_canvases(
     partial_mask = position_ids < prefix_len_tensor.unsqueeze(1)
     # Keep prefix tokens unmasked explicitly (pad_id never appears in prefix).
     _ = bos_id
-    return canvas, partial_mask, active_lengths, ref_token_lengths
+    return canvas, partial_mask, active_lengths, expanded_refs
+
+
+def _score_candidate(
+    out_tokens: torch.Tensor,
+    out_scores: torch.Tensor,
+    partial_mask: torch.Tensor,
+    active_len: int,
+    tokenizer: Any,
+) -> float:
+    """Compute mean log-probability over generated content tokens before EOS/PAD."""
+    bos_id = tokenizer.bos_token_id
+    eos_id = tokenizer.eos_token_id
+    pad_id = tokenizer.pad_token_id
+
+    seq = out_tokens[:active_len]
+    sc = out_scores[:active_len]
+    p_mask = partial_mask[:active_len]
+    stop_mask = (~p_mask) & ((seq == eos_id) | (seq == pad_id))
+    stop_positions = stop_mask.nonzero(as_tuple=True)[0]
+    if len(stop_positions) > 0:
+        first_stop = int(stop_positions[0].item())
+        seq = seq[:first_stop]
+        sc = sc[:first_stop]
+        p_mask = p_mask[:first_stop]
+    keep_mask = seq.ne(pad_id) & seq.ne(bos_id) & seq.ne(eos_id) & (~p_mask)
+    cand_scores = sc[keep_mask]
+    finite_scores = cand_scores[torch.isfinite(cand_scores)]
+    if finite_scores.numel() == 0:
+        return -float("inf")
+    return float(finite_scores.mean().item())
+
+
+def _select_candidate_index(
+    *,
+    decoder_out: decoder_out_t,
+    partial_mask: torch.Tensor,
+    active_lengths: list[int],
+    base: int,
+    beam_factor: int,
+    tokenizer: Any,
+    mbr_mode: str = "score",
+) -> int:
+    """Select the winning candidate index among ``[base, base + beam_factor)``."""
+    cand_scores = [
+        _score_candidate(
+            decoder_out.output_tokens[base + j],
+            decoder_out.output_scores[base + j],
+            partial_mask[base + j],
+            active_lengths[base + j],
+            tokenizer,
+        )
+        for j in range(beam_factor)
+    ]
+    if mbr_mode == "consensus" and beam_factor > 1:
+        cand_texts = [
+            _finalize_output(
+                decoder_out.output_tokens[base + j],
+                partial_mask[base + j],
+                active_lengths[base + j],
+                tokenizer,
+            )[0]
+            for j in range(beam_factor)
+        ]
+        chrf = sacrebleu.metrics.CHRF(word_order=2)
+        best_j = 0
+        best_key = (-float("inf"), -float("inf"))
+        for j in range(beam_factor):
+            if not cand_texts[j]:
+                avg_sim = 0.0
+            else:
+                sims = [
+                    float(chrf.sentence_score(cand_texts[j], [cand_texts[k]]).score)
+                    for k in range(beam_factor)
+                    if k != j and cand_texts[k]
+                ]
+                avg_sim = float(np.mean(sims)) if sims else 0.0
+            key = (avg_sim, cand_scores[j])
+            if key > best_key:
+                best_key = key
+                best_j = j
+        return base + best_j
+
+    best_j = int(np.argmax(cand_scores))
+    return base + best_j
 
 
 def _finalize_output(
@@ -610,6 +1131,174 @@ def _sync_device(device: str) -> None:
         torch.cuda.synchronize()
 
 
+def _prepare_audio_batch(
+    *,
+    batch_rows: list[dict[str, Any]],
+    feature_extractor: Any,
+    device: str,
+    batch_start: int = 0,
+) -> tuple[list[dict[str, Any]], list[float], torch.Tensor | None, torch.Tensor | None]:
+    """Decode raw audio waveforms and collate padded input tensors for a batch."""
+    batch_waveforms: list[np.ndarray] = []
+    batch_durations: list[float] = []
+    valid_rows: list[dict[str, Any]] = []
+
+    for row in batch_rows:
+        try:
+            raw_audio = row["audio"]
+            if isinstance(raw_audio, dict) and raw_audio.get("bytes") is not None:
+                waveform = load_audio_from_bytes(raw_audio["bytes"], target_sr=16000)
+            elif isinstance(raw_audio, dict) and raw_audio.get("array") is not None:
+                waveform = np.asarray(raw_audio["array"], dtype=np.float32)
+            else:
+                raise ValueError("Unsupported audio format in dataset row.")
+            batch_waveforms.append(waveform)
+            batch_durations.append(len(waveform) / 16000.0)
+            valid_rows.append(row)
+        except Exception as exc:  # noqa: BLE001
+            print(f"\nFailed to load audio near index {batch_start}: {exc}. Skipping.")
+
+    if not valid_rows:
+        return [], [], None, None
+
+    max_audio_len = max(w.shape[0] for w in batch_waveforms)
+    padded_audio_len = ((max_audio_len + 79) // 80) * 80
+    audio_values = torch.zeros(len(batch_waveforms), padded_audio_len, device=device)
+    audio_attention_mask = torch.zeros(
+        len(batch_waveforms), padded_audio_len, dtype=torch.long, device=device
+    )
+    for idx, waveform in enumerate(batch_waveforms):
+        audio_inputs = feature_extractor(
+            waveform, sampling_rate=16000, return_tensors="pt"
+        )
+        raw_val = audio_inputs.input_values.to(device)[0]
+        audio_values[idx, : raw_val.size(0)] = raw_val
+        audio_attention_mask[idx, : raw_val.size(0)] = 1
+
+    if device.startswith("cuda"):
+        audio_values = audio_values.to(torch.bfloat16)
+
+    return valid_rows, batch_durations, audio_values, audio_attention_mask
+
+
+def evaluate_syllable_length_on_rows(
+    *,
+    model: DiscreteDiffusionModel,
+    tokenizer: Any,
+    feature_extractor: Any,
+    rows: list[dict[str, Any]],
+    device: str,
+    batch_size: int = 32,
+    infer_buffer_ratio: float | None = None,
+    infer_buffer_min: int | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate ``SyllableLengthPredictor`` accuracy and canvas coverage on raw audio rows."""
+    predictor = getattr(model, "syllable_length_predictor", None)
+    if predictor is None or not rows:
+        return None
+
+    ratio, buf_min, max_tgt = resolve_infer_buffer_params(
+        model,
+        infer_buffer_ratio=infer_buffer_ratio,
+        infer_buffer_min=infer_buffer_min,
+    )
+    pred_param = next(predictor.parameters())
+    pred_syl_list: list[int] = []
+    true_syl_list: list[int] = []
+    pred_en_list: list[int] = []
+    true_en_list: list[int] = []
+
+    with torch.no_grad():
+        for start in range(0, len(rows), batch_size):
+            batch_rows = rows[start : min(start + batch_size, len(rows))]
+            valid_rows, _, audio_values, audio_attention_mask = _prepare_audio_batch(
+                batch_rows=batch_rows,
+                feature_extractor=feature_extractor,
+                device=device,
+                batch_start=start,
+            )
+            if not valid_rows or audio_values is None:
+                continue
+            audio_embeds, audio_mask = model.encode_audio_for_length(
+                audio_features=audio_values,
+                audio_attention_mask=audio_attention_mask,
+            )
+            outputs = predictor(
+                audio_embeds.to(device=pred_param.device, dtype=pred_param.dtype),
+                audio_mask.to(device=pred_param.device),
+                true_syllable_count=None,
+            )
+            pred_syl_list.extend(outputs["pred_syllable_count"].detach().cpu().tolist())
+            pred_en_list.extend(outputs["pred_en_len"].detach().cpu().tolist())
+            for r in valid_rows:
+                true_en_list.append(
+                    len(
+                        tokenizer.encode(r["english"].strip(), add_special_tokens=False)
+                    )
+                )
+                if r.get("vi_syllable_count") is not None:
+                    true_syl_list.append(int(r["vi_syllable_count"]))
+                elif r.get("vietnamese") or r.get("vi_text"):
+                    vi_txt = str(r.get("vietnamese") or r.get("vi_text") or "")
+                    true_syl_list.append(count_vi_syllables(vi_txt))
+
+    if not pred_en_list:
+        return None
+
+    pred_en_arr = np.asarray(pred_en_list, dtype=np.int64)
+    true_en_arr = np.asarray(true_en_list, dtype=np.int64)
+    required = true_en_arr + 1
+
+    def _cov_and_waste(r: float, m: int) -> tuple[float, float]:
+        canvas = np.array(
+            [
+                compute_canvas_length(
+                    int(p),
+                    infer_buffer_ratio=r,
+                    infer_buffer_min=m,
+                    max_target_len=max_tgt,
+                )
+                for p in pred_en_arr
+            ],
+            dtype=np.int64,
+        )
+        return float(np.mean(canvas >= required)), float(np.mean(canvas - required))
+
+    raw_cov, raw_waste = _cov_and_waste(0.0, 1)
+    def_cov, def_waste = _cov_and_waste(0.1, 2)
+    cal_cov, cal_waste = _cov_and_waste(ratio, buf_min)
+
+    result: dict[str, Any] = {
+        "num_samples": int(pred_en_arr.size),
+        "en_mae": float(np.mean(np.abs(pred_en_arr - true_en_arr))),
+        "mean_pred_en_len": float(np.mean(pred_en_arr)),
+        "mean_true_en_len": float(np.mean(true_en_arr)),
+        "raw_coverage": raw_cov,
+        "raw_mean_wasted_slots": raw_waste,
+        "default_ratio": 0.1,
+        "default_min": 2,
+        "default_coverage": def_cov,
+        "default_mean_wasted_slots": def_waste,
+        "infer_buffer_ratio": float(ratio),
+        "infer_buffer_min": int(buf_min),
+        "calibrated_coverage": cal_cov,
+        "calibrated_mean_wasted_slots": cal_waste,
+    }
+    if len(true_syl_list) == len(pred_syl_list):
+        pred_syl_arr = np.asarray(pred_syl_list, dtype=np.int64)
+        true_syl_arr = np.asarray(true_syl_list, dtype=np.int64)
+        syl_err = np.abs(pred_syl_arr - true_syl_arr)
+        result.update(
+            {
+                "syl_mae": float(np.mean(syl_err)),
+                "syl_exact_acc": float(np.mean(syl_err == 0)),
+                "syl_acc_pm1": float(np.mean(syl_err <= 1)),
+                "syl_acc_pm2": float(np.mean(syl_err <= 2)),
+            }
+        )
+    return result
+
+
 def run_evaluation(
     *,
     model: DiscreteDiffusionModel,
@@ -625,6 +1314,23 @@ def run_evaluation(
     max_length: int = 64,
     warmup_batches: int = 1,
     show_progress: bool = True,
+    temperature: float = 1.0,
+    confidence_criterion: str = "log_prob",
+    argmax_decoding: bool | None = None,
+    temperature_annealing: bool = False,
+    remask_ratio: float = 0.0,
+    dedup_adjacent: bool = False,
+    dedup_prob_gap: float = 0.5,
+    adjacent_rep_penalty: float = 1.0,
+    ngram_rep_penalty: float = 1.0,
+    ngram_size: int = 2,
+    polish_steps: int = 0,
+    polish_ratio: float = 0.15,
+    mbr: int = 1,
+    mbr_mode: str = "score",
+    infer_buffer_ratio: float | None = None,
+    infer_buffer_min: int | None = None,
+    cache_audio_embeds: bool = False,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     """Run batched English vi-to-en evaluation over dataset rows.
 
@@ -643,6 +1349,26 @@ def run_evaluation(
         max_length: Max target canvas length for ``"syllable"`` mode.
         warmup_batches: Number of initial batches excluded from speed metrics.
         show_progress: Whether to display a tqdm progress bar.
+        temperature: Sampling temperature (used when ``argmax_decoding=False``).
+        confidence_criterion: Unmasking confidence criterion (``"log_prob"``,
+            ``"margin"``, or ``"neg_entropy"``).
+        argmax_decoding: Optional override for ``model.config.argmax_decoding``.
+        temperature_annealing: Linearly anneal sampling temperature across steps.
+        remask_ratio: ReMDM-style active remasking ratio at intermediate steps.
+        dedup_adjacent: Re-mask adjacent duplicate tokens during denoising and
+            resolve collisions on the final step.
+        dedup_prob_gap: Max probability gap for final-step adjacent dedup.
+        adjacent_rep_penalty: Logit repetition penalty against immediate neighbors.
+        ngram_rep_penalty: Logit repetition penalty against repeated n-grams.
+        ngram_size: N-gram order for ``ngram_rep_penalty``.
+        polish_steps: Post-unmasking low-confidence refinement rounds.
+        polish_ratio: Fraction of active tokens re-masked per polish round.
+        mbr: Minimum Bayes Risk sample multiplicity per length beam.
+        mbr_mode: Candidate selection mode (``"score"`` or ``"consensus"``).
+        infer_buffer_ratio: Optional override for syllable length buffer ratio.
+        infer_buffer_min: Optional override for syllable length buffer minimum.
+        cache_audio_embeds: Encode audio once per batch and reuse embeddings across
+            diffusion steps (faster multi-step decoding with identical logits).
 
     Returns:
         Tuple of ``(summary_metrics, details_dict)``.
@@ -652,6 +1378,24 @@ def run_evaluation(
     mask_id = tokenizer.mask_token_id
     pad_id = tokenizer.pad_token_id
     prefix = resolve_prefix_tokens(model, tokenizer)
+
+    extra_denoise_kwargs: dict[str, Any] = {}
+    if confidence_criterion != "log_prob":
+        extra_denoise_kwargs["confidence_criterion"] = confidence_criterion
+    if argmax_decoding is not None:
+        extra_denoise_kwargs["argmax_decoding"] = argmax_decoding
+    if temperature_annealing:
+        extra_denoise_kwargs["temperature_annealing"] = True
+    if remask_ratio > 0.0:
+        extra_denoise_kwargs["remask_ratio"] = remask_ratio
+    if dedup_adjacent:
+        extra_denoise_kwargs["dedup_adjacent"] = True
+        extra_denoise_kwargs["dedup_prob_gap"] = dedup_prob_gap
+    if adjacent_rep_penalty > 1.0:
+        extra_denoise_kwargs["adjacent_rep_penalty"] = adjacent_rep_penalty
+    if ngram_rep_penalty > 1.0:
+        extra_denoise_kwargs["ngram_rep_penalty"] = ngram_rep_penalty
+        extra_denoise_kwargs["ngram_size"] = ngram_size
 
     refs: list[str] = []
     hyps: list[str] = []
@@ -678,52 +1422,54 @@ def run_evaluation(
 
     for b_idx, batch_start in iterator:
         batch_rows = rows[batch_start : min(batch_start + batch_size, total_samples)]
-        batch_waveforms: list[np.ndarray] = []
-        batch_durations: list[float] = []
-        valid_rows: list[dict[str, Any]] = []
-
-        for row in batch_rows:
-            try:
-                raw_audio = row["audio"]
-                if isinstance(raw_audio, dict) and "bytes" in raw_audio:
-                    waveform = load_audio_from_bytes(
-                        raw_audio["bytes"], target_sr=16000
-                    )
-                elif isinstance(raw_audio, dict) and "array" in raw_audio:
-                    waveform = np.asarray(raw_audio["array"], dtype=np.float32)
-                else:
-                    raise ValueError("Unsupported audio format in dataset row.")
-                batch_waveforms.append(waveform)
-                batch_durations.append(len(waveform) / 16000.0)
-                valid_rows.append(row)
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    f"\nFailed to load audio near index {batch_start}: {exc}. Skipping."
-                )
-
-        if not valid_rows:
+        valid_rows, batch_durations, audio_values, audio_attention_mask = (
+            _prepare_audio_batch(
+                batch_rows=batch_rows,
+                feature_extractor=feature_extractor,
+                device=device,
+                batch_start=batch_start,
+            )
+        )
+        if not valid_rows or audio_values is None:
             continue
 
         audio_durations.extend(batch_durations)
 
-        max_audio_len = max(w.shape[0] for w in batch_waveforms)
-        padded_audio_len = ((max_audio_len + 79) // 80) * 80
-        audio_values = torch.zeros(
-            len(batch_waveforms), padded_audio_len, device=device
+        use_cached_audio = (
+            cache_audio_embeds
+            and getattr(model, "audio_encoder", None) is not None
+            and getattr(model, "has_audio_encoder", False)
         )
-        audio_attention_mask = torch.zeros(
-            len(batch_waveforms), padded_audio_len, dtype=torch.long, device=device
-        )
-        for idx, waveform in enumerate(batch_waveforms):
-            audio_inputs = feature_extractor(
-                waveform, sampling_rate=16000, return_tensors="pt"
-            )
-            raw_val = audio_inputs.input_values.to(device)[0]
-            audio_values[idx, : raw_val.size(0)] = raw_val
-            audio_attention_mask[idx, : raw_val.size(0)] = 1
 
-        if device.startswith("cuda"):
-            audio_values = audio_values.to(torch.bfloat16)
+        _sync_device(device)
+        start_time = time.perf_counter()
+
+        precomp_embeds = None
+        precomp_mask = None
+        if use_cached_audio:
+            with torch.no_grad():
+                audio_outputs = model.audio_encoder(
+                    audio_values, attention_mask=audio_attention_mask
+                )
+                precomp_embeds = audio_outputs.last_hidden_state
+                if (
+                    hasattr(audio_outputs, "attention_mask")
+                    and audio_outputs.attention_mask is not None
+                ):
+                    precomp_mask = audio_outputs.attention_mask.int()
+                elif audio_attention_mask is not None:
+                    precomp_mask = (
+                        model.audio_encoder._get_feature_vector_attention_mask(
+                            precomp_embeds.size(1), audio_attention_mask
+                        ).int()
+                    )
+                else:
+                    precomp_mask = torch.ones(
+                        precomp_embeds.size(0),
+                        precomp_embeds.size(1),
+                        dtype=torch.int,
+                        device=precomp_embeds.device,
+                    )
 
         canvas, partial_mask, active_lengths, batch_ref_lens = _build_canvases(
             model=model,
@@ -735,19 +1481,29 @@ def run_evaluation(
             length_beam=length_beam,
             max_length=max_length,
             device=device,
-            audio_features=audio_values,
-            audio_attention_mask=audio_attention_mask,
+            audio_features=None if use_cached_audio else audio_values,
+            audio_attention_mask=None if use_cached_audio else audio_attention_mask,
+            precomputed_audio_embeds=precomp_embeds,
+            precomputed_audio_mask=precomp_mask,
+            mbr=mbr,
+            infer_buffer_ratio=infer_buffer_ratio,
+            infer_buffer_min=infer_buffer_min,
         )
 
-        # If length_beam > 1 in predicted mode, expand audio features to match.
         beam_factor = (
             length_beam if (length_mode == "predicted" and length_beam > 1) else 1
-        )
+        ) * max(1, int(mbr))
         if beam_factor > 1:
-            audio_values = audio_values.repeat_interleave(beam_factor, dim=0)
-            audio_attention_mask = audio_attention_mask.repeat_interleave(
-                beam_factor, dim=0
-            )
+            if use_cached_audio and precomp_embeds is not None:
+                precomp_embeds = precomp_embeds.repeat_interleave(beam_factor, dim=0)
+                if precomp_mask is not None:
+                    precomp_mask = precomp_mask.repeat_interleave(beam_factor, dim=0)
+            else:
+                audio_values = audio_values.repeat_interleave(beam_factor, dim=0)
+                if audio_attention_mask is not None:
+                    audio_attention_mask = audio_attention_mask.repeat_interleave(
+                        beam_factor, dim=0
+                    )
 
         non_fixed_sym_masks = (
             canvas.ne(pad_id) & canvas.ne(bos_id) & canvas.ne(eos_id) & ~partial_mask
@@ -755,8 +1511,9 @@ def run_evaluation(
         output_scores = torch.zeros_like(canvas, dtype=torch.float32)
         output_mask = canvas.eq(mask_id)
 
-        _sync_device(device)
-        start_time = time.perf_counter()
+        if not use_cached_audio:
+            _sync_device(device)
+            start_time = time.perf_counter()
 
         decoder_out = decoder_out_t(
             output_tokens=canvas.clone(),
@@ -768,15 +1525,41 @@ def run_evaluation(
             max_step=iterations,
             history=None,
         )
+        audio_kw = (
+            {
+                "precomputed_audio_embeds": precomp_embeds,
+                "precomputed_audio_mask": precomp_mask,
+            }
+            if use_cached_audio
+            else {
+                "audio_features": audio_values,
+                "audio_attention_mask": audio_attention_mask,
+            }
+        )
         with torch.no_grad():
             for _ in range(iterations):
                 decoder_out = model.denoise_step(
                     decoder_out,
                     partial_mask,
-                    temperature=1.0,
+                    temperature=temperature,
                     strategy=strategy,
-                    audio_features=audio_values,
-                    audio_attention_mask=audio_attention_mask,
+                    **audio_kw,
+                    **extra_denoise_kwargs,
+                )
+            if polish_steps > 0 and getattr(model, "remask_head", None) is None:
+                decoder_out = model.polish_decode_state(
+                    decoder_out,
+                    partial_mask,
+                    polish_steps=polish_steps,
+                    polish_ratio=polish_ratio,
+                    temperature=temperature,
+                    argmax_decoding=argmax_decoding,
+                    dedup_adjacent=dedup_adjacent,
+                    dedup_prob_gap=dedup_prob_gap,
+                    adjacent_rep_penalty=adjacent_rep_penalty,
+                    ngram_rep_penalty=ngram_rep_penalty,
+                    ngram_size=ngram_size,
+                    **audio_kw,
                 )
 
         _sync_device(device)
@@ -786,23 +1569,15 @@ def run_evaluation(
         is_timed = b_idx >= effective_warmup
         for i, row in enumerate(valid_rows):
             if beam_factor > 1:
-                best_j = 0
-                best_score = -float("inf")
-                base = i * beam_factor
-                for j in range(beam_factor):
-                    cand_scores = decoder_out.output_scores[base + j][
-                        ~partial_mask[base + j]
-                    ]
-                    finite_scores = cand_scores[torch.isfinite(cand_scores)]
-                    mean_score = (
-                        float(finite_scores.mean().item())
-                        if finite_scores.numel() > 0
-                        else -float("inf")
-                    )
-                    if mean_score > best_score:
-                        best_score = mean_score
-                        best_j = j
-                pick = base + best_j
+                pick = _select_candidate_index(
+                    decoder_out=decoder_out,
+                    partial_mask=partial_mask,
+                    active_lengths=active_lengths,
+                    base=i * beam_factor,
+                    beam_factor=beam_factor,
+                    tokenizer=tokenizer,
+                    mbr_mode=mbr_mode,
+                )
             else:
                 pick = i
 
@@ -935,6 +1710,106 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Target device (cuda, mps, or cpu). Auto-selects cuda or cpu if omitted.",
     )
+    parser.add_argument(
+        "--fleurs-cache-dir",
+        type=str,
+        default=None,
+        help="Optional cache directory for aligned FLEURS Parquet splits.",
+    )
+    parser.add_argument(
+        "--confidence-criterion",
+        type=str,
+        choices=["log_prob", "margin", "neg_entropy"],
+        default="log_prob",
+        help="Unmasking confidence criterion (default: log_prob).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=1.0,
+        help="Sampling temperature when --sample is set.",
+    )
+    parser.add_argument(
+        "--sample",
+        action="store_true",
+        help="Enable categorical sampling instead of deterministic argmax.",
+    )
+    parser.add_argument(
+        "--temperature-annealing",
+        action="store_true",
+        help="Linearly anneal temperature across denoising steps when sampling.",
+    )
+    parser.add_argument(
+        "--remask-ratio",
+        type=float,
+        default=0.0,
+        help="ReMDM active remasking fraction at intermediate steps.",
+    )
+    parser.add_argument(
+        "--dedup-adjacent",
+        action="store_true",
+        help="Re-mask adjacent duplicate tokens during denoising and tie-break on final step.",
+    )
+    parser.add_argument(
+        "--dedup-prob-gap",
+        type=float,
+        default=0.5,
+        help="Max top1-alt probability gap for final-step adjacent dedup replacement.",
+    )
+    parser.add_argument(
+        "--adjacent-rep-penalty",
+        type=float,
+        default=1.0,
+        help="Multiplicative repetition penalty (>1.0) on immediate neighbor tokens.",
+    )
+    parser.add_argument(
+        "--ngram-rep-penalty",
+        type=float,
+        default=1.0,
+        help="Multiplicative repetition penalty (>1.0) on repeated n-grams.",
+    )
+    parser.add_argument(
+        "--polish-steps",
+        type=int,
+        default=0,
+        help="Post-unmasking low-confidence refinement steps.",
+    )
+    parser.add_argument(
+        "--polish-ratio",
+        type=float,
+        default=0.15,
+        help="Fraction of active tokens re-masked per polish step.",
+    )
+    parser.add_argument(
+        "--mbr",
+        type=int,
+        default=1,
+        help="Minimum Bayes Risk candidate multiplicity per beam.",
+    )
+    parser.add_argument(
+        "--mbr-mode",
+        type=str,
+        choices=["score", "consensus"],
+        default="score",
+        help="Candidate selection rule when length_beam*mbr > 1.",
+    )
+    parser.add_argument(
+        "--infer-buffer-ratio",
+        type=float,
+        default=None,
+        help="Optional override for syllable length buffer ratio.",
+    )
+    parser.add_argument(
+        "--infer-buffer-min",
+        type=int,
+        default=None,
+        help="Optional override for syllable length buffer min slots.",
+    )
+    parser.add_argument(
+        "--cache-audio-embeds",
+        action="store_true",
+        help="Encode audio once per batch and reuse embeddings across denoising steps.",
+    )
     return parser.parse_args()
 
 
@@ -958,11 +1833,13 @@ def main() -> None:
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(audio_encoder_name)
 
     print(f"Loading dataset {args.dataset_id} (split={args.split})...")
-    ds = load_dataset(args.dataset_id)[args.split]
-    total_samples = len(ds)
-    limit = total_samples if args.limit <= 0 else min(args.limit, total_samples)
-    rows = [ds[i] for i in range(limit)]
-    print(f"Loaded {total_samples} samples. Evaluating first {limit} samples.")
+    rows, dataset_stats = load_eval_rows(
+        args.dataset_id,
+        args.split,
+        limit=args.limit,
+        fleurs_cache_dir=args.fleurs_cache_dir,
+    )
+    print(f"Evaluating {len(rows)} samples (split={args.split}).")
 
     summary, details = run_evaluation(
         model=model,
@@ -977,6 +1854,32 @@ def main() -> None:
         length_beam=args.length_beam,
         max_length=args.max_length,
         warmup_batches=args.warmup_batches,
+        temperature=args.temperature,
+        confidence_criterion=args.confidence_criterion,
+        argmax_decoding=(False if args.sample else None),
+        temperature_annealing=args.temperature_annealing,
+        remask_ratio=args.remask_ratio,
+        dedup_adjacent=args.dedup_adjacent,
+        dedup_prob_gap=args.dedup_prob_gap,
+        adjacent_rep_penalty=args.adjacent_rep_penalty,
+        ngram_rep_penalty=args.ngram_rep_penalty,
+        polish_steps=args.polish_steps,
+        polish_ratio=args.polish_ratio,
+        mbr=args.mbr,
+        mbr_mode=args.mbr_mode,
+        infer_buffer_ratio=args.infer_buffer_ratio,
+        infer_buffer_min=args.infer_buffer_min,
+        cache_audio_embeds=args.cache_audio_embeds,
+    )
+    length_predictor_stats = evaluate_syllable_length_on_rows(
+        model=model,
+        tokenizer=tokenizer,
+        feature_extractor=feature_extractor,
+        rows=rows,
+        device=device,
+        batch_size=max(1, min(64, args.batch_size)),
+        infer_buffer_ratio=args.infer_buffer_ratio,
+        infer_buffer_min=args.infer_buffer_min,
     )
 
     print("\n" + "=" * 60)
@@ -997,11 +1900,14 @@ def main() -> None:
     )
     print(
         f"Flags: cut_rate={summary['cut_rate']:.3f} | "
-        f"repeat_3gram_rate={summary['repeat_3gram_rate']:.3f} | "
-        f"non_latin_rate={summary['non_latin_rate']:.3f}"
+        f"adj_1gram={summary['repeat_1gram_adj_rate']:.3f} | "
+        f"2gram={summary['repeat_2gram_rate']:.3f} | "
+        f"3gram={summary['repeat_3gram_rate']:.3f} | "
+        f"non_latin={summary['non_latin_rate']:.3f}"
     )
     print(
-        f"Speed: {summary['avg_time_per_sample_sec']:.3f}s/sample | "
+        f"Speed: {summary['avg_time_per_sample_sec']:.3f}s/sample "
+        f"(p50={summary['latency_p50_ms']:.1f}ms, p95={summary['latency_p95_ms']:.1f}ms) | "
         f"RTF={summary['rtf']:.3f} | {summary['tokens_per_sec']:.1f} tok/s"
     )
     print("=" * 60)
@@ -1012,10 +1918,20 @@ def main() -> None:
             "resolved_device": device,
             "checkpoint_format": fmt_label,
             "model_length_mode": getattr(config, "length_mode", "legacy"),
-            "infer_buffer_ratio": getattr(config, "infer_buffer_ratio", None),
-            "infer_buffer_min": getattr(config, "infer_buffer_min", None),
+            "infer_buffer_ratio": (
+                args.infer_buffer_ratio
+                if args.infer_buffer_ratio is not None
+                else getattr(config, "infer_buffer_ratio", None)
+            ),
+            "infer_buffer_min": (
+                args.infer_buffer_min
+                if args.infer_buffer_min is not None
+                else getattr(config, "infer_buffer_min", None)
+            ),
             "num_samples": len(details["refs"]),
         },
+        "dataset_stats": dataset_stats,
+        "length_predictor": length_predictor_stats,
         "summary": {"english": summary},
         "details": {"english": details},
     }

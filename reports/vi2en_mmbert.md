@@ -4,29 +4,29 @@ Evaluation report for offline Vietnamese-to-English (`vi -> en`) discrete diffus
 
 ## Comparison Table (100-Sample Validation Benchmark)
 
-| Metric | v1 (predicted) | mmBERT-small pilot 10k (oracle) | New Model (predicted) |
-| --- | ---: | ---: | ---: |
-| BLEU-1 (norm) | 38.02 | 34.81 | TBD |
-| BLEU-2 (norm) | 28.83 | 24.43 | TBD |
-| BLEU-3 (norm) | 22.51 | 17.43 | TBD |
-| BLEU-4 (norm) | 17.74 | 12.83 | TBD |
-| BLEU-1 (raw) | 28.67 | 38.51 | TBD |
-| BLEU-2 (raw) | 19.85 | 26.25 | TBD |
-| BLEU-3 (raw) | 13.99 | 18.75 | TBD |
-| BLEU-4 (raw) | 9.90 | 13.75 | TBD |
-| chrF++ (norm) | 40.07 | 32.01 | TBD |
-| chrF++ (raw) | 33.17 | 31.92 | TBD |
-| Avg time / sample (s) | 0.097s | 0.045s | TBD |
-| RTF | 0.0238 | 0.0110 | TBD |
-| Speed (tok/s) | 162.7 | 302.9 | TBD |
-| Mean pred length (tok) | 15.81 | 13.56 | TBD |
-| Mean ref length (tok) | N/A | 14.24 | TBD |
-| Length ratio (pred/ref) | N/A | 0.952 | TBD |
-| Canvas cut rate | N/A | 0.000 | TBD |
-| 3-gram repeat rate | 0.110 | 0.000 | TBD |
-| Non-Latin char rate | 0.060 | 0.000 | TBD |
+| Metric | v1 (predicted) | Pilot 10k before fix (`[BOS, <vi_en>]`) | Pilot 10k after fix (`[<vi_en>, BOS]`) | New Model (predicted) |
+| --- | ---: | ---: | ---: | ---: |
+| BLEU-1 (norm) | 38.02 | 34.81 | **40.17** (`+5.36`) | TBD |
+| BLEU-2 (norm) | 28.83 | 24.43 | **28.40** (`+3.97`) | TBD |
+| BLEU-3 (norm) | 22.51 | 17.43 | **21.18** (`+3.75`) | TBD |
+| BLEU-4 (norm) | 17.74 | 12.83 | **16.24** (`+3.41`) | TBD |
+| BLEU-1 (raw) | 28.67 | 38.51 | **42.37** (`+3.86`) | TBD |
+| BLEU-2 (raw) | 19.85 | 26.25 | **29.13** (`+2.88`) | TBD |
+| BLEU-3 (raw) | 13.99 | 18.75 | **21.61** (`+2.86`) | TBD |
+| BLEU-4 (raw) | 9.90 | 13.75 | **16.48** (`+2.73`) | TBD |
+| chrF++ (norm) | 40.07 | 32.01 | **35.79** (`+3.78`) | TBD |
+| chrF++ (raw) | 33.17 | 31.92 | **35.20** (`+3.28`) | TBD |
+| Avg time / sample (s) | 0.097s | 0.045s | **0.042s** | TBD |
+| RTF | 0.0238 | 0.0110 | **0.0103** | TBD |
+| Speed (tok/s) | 162.7 | 302.9 | **330.9** | TBD |
+| Mean pred length (tok) | 15.81 | 13.56 | **13.87** | TBD |
+| Mean ref length (tok) | N/A | 14.24 | **14.24** | TBD |
+| Length ratio (pred/ref) | N/A | 0.952 | **0.974** | TBD |
+| Canvas cut rate | N/A | 0.000 | **0.000** | TBD |
+| 3-gram repeat rate | 0.110 | 0.000 | **0.010** | TBD |
+| Non-Latin char rate | 0.060 | 0.000 | **0.000** | TBD |
 
-> Note: `mmBERT-small pilot 10k (oracle)` comes from [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot) (`checkpoint-8000`) evaluated with oracle target length on `1x H100 80GB`. The `New Model (predicted)` column remains `TBD` until a syllable length predictor is trained and evaluated. See [`reports/vi2en_mmbert_pilot_10k.md`](vi2en_mmbert_pilot_10k.md) for the full 10,261-sample split results, learning curve, and optimization sweep.
+> Note: `mmBERT-small pilot 10k (oracle)` comes from [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot) (`checkpoint-8000`) evaluated with oracle target length on `1x H100 80GB`. The prior run (`[BOS, <vi_en>]`) used the legacy XLM-R prefix order in `scripts/model-manager/eval_vi2en.py`, which shifted slots `0–1` relative to `StreamingVi2EnMmBertDataset` (`[<vi_en>, BOS]`) and caused 1–3 leading tokens to be dropped. Fixing prefix resolution via `resolve_prefix_tokens()` restores full leading-token alignment (`BLEU-4` norm `12.83 -> 16.24` on 100 samples, `11.56 -> 14.23` on all `10,261` samples, matching `dd_trainer.py`'s `14.2749`). Re-evaluation cost on Modal `1x H100`: `$0.0306` (`25.65s`, `n=100`, app `ap-tsBcLSkZGChGLqMJcibde2`) and `$0.2641` (`221.65s`, `n=10,261`, app `ap-RWTRQHuwNN3z1Q6gtOrPrL`). The `New Model (predicted)` column remains `TBD` until a syllable length predictor is trained and evaluated. See [`reports/vi2en_mmbert_pilot_10k.md`](vi2en_mmbert_pilot_10k.md) for the full root-cause audit, 10,261-sample before/after table, learning curve, and optimization sweep.
 
 ## Metric Definitions
 
@@ -44,28 +44,28 @@ Evaluation report for offline Vietnamese-to-English (`vi -> en`) discrete diffus
 
 ## Qualitative Samples (First 20)
 
-| # | Reference | v1 (predicted) | mmBERT-small pilot 10k (oracle) | New Model (predicted) |
-| ---: | --- | --- | --- | --- |
-| 1 | Mir Tobacco Company, 1929 | the company of the tobaccos is one thousand nine hundred twenty nine | Imperial Company, 1929 | TBD |
-| 2 | They may try to exert more control over their environment or circumstances. | they can try to gain more control over their environment or their circumstances | to gain more control over their own environment or or circumstances. | TBD |
-| 3 | If the kids want to eat anything, let them eat it. | some victims wounded and missings reported that | media and injured people were sent sent to report to them. | TBD |
-| 4 | Therefore, divide the feng land into five parts. | therefore divide the soil into five parts | , they divided the land into five plots. | TBD |
-| 5 | They consider me a future friend; after that, I got another pen name: Ant. | so that they can be like their true friends in the future i vell added a more title na na little ants in the future | them to be friends in the future. How can I make a piece a piece? | TBD |
-| 6 | Continue eating and watch as the heavy drinkers compete in drinking contests. | continue to enjoy meals and watch the high ranking seniors compete against each other | and and watch the tall players compete up to with each other. | TBD |
-| 7 | I wonder if there’s anything wrong with the junior manager. | i wonder what the former manager is doing | , there’s no problem with anything running the business. | TBD |
-| 8 | But it doesn’t mean they’re husband and wife yet. | but it s not a desperate meaning yet | , but it’s not a mere of righteousness at all. | TBD |
-| 9 | Those who give are much happier. | those who give it away will be much happier than others | will be much happier people. | TBD |
-| 10 | Having been enamored with the beautiful queen since before. | who has fallen for the beautiful queen before | evokes the longing of the beautiful flowers from before. | TBD |
-| 11 | I always feel that this person’s recognition is extremely valuable to me. | additionally it will refuse to enter if found with a criminal record charge at the border | , they refuse to interfere if they identify the criminal victim in the. | TBD |
-| 12 | Because of that kid, my family had to accept her as a daughter-in-law. | perform excellently compared to their competitors | ing compared to the competitors of the competitors; it’s a well-of thing. | TBD |
-| 13 | The group’s YouTube channel has gained more popularity. | the group s youtube channel has received a lot of love | ’s drug to receive received much more affection. | TBD |
-| 14 | Hey, Sian, I love her and I want to marry her. | listen siam i love nita and i want to marry her | , I, I, N, and I want to marry her. | TBD |
-| 15 | The pass showcased the English midfielder’s all-round ability | on may 30 the german national defense minister | 30: German Minister of Defense Defense, Minister | TBD |
-| 16 | If you do what others do, you’ll only get what others have. | if you follow what the others do you ll only get what others have | follows what others do, you you’ll only get what others have. | TBD |
-| 17 | Probably she won’t eat it; you guys go ahead and eat. | i m not afraid of you at all | , I don’t eat. Mom Mom, I eat eat. | TBD |
-| 18 | Clearly, this has had a great effect. | clearly this has had a great effect on it | , this has made a great impact. | TBD |
-| 19 | Just as dawn broke and filial piety returned, the King of Zhao had died. | at dawn when the filialen returned the million king was dead | in the dawn morning of the emperor returning, the the million king died. | TBD |
-| 20 | People rummaged through the corpses of Muslims who had been brutally killed to see if their jackets or shoes were better than theirs. | people searched for mosss who who who killed them were fier brutally to see whether their jacket or their shoes were better than them or not | police who killed the dead bodies brutally to to see whether they’re their clothes or their shoes than than themselves or not. | TBD |
+| # | Reference | v1 (predicted) | Pilot 10k before fix (`[BOS, <vi_en>]`) | Pilot 10k after fix (`[<vi_en>, BOS]`, oracle) | New Model (predicted) |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | Mir Tobacco Company, 1929 | the company of the tobaccos is one thousand nine hundred twenty nine | Imperial Company, 1929 | May miracle tobacco company, ’29 | TBD |
+| 2 | They may try to exert more control over their environment or circumstances. | they can try to gain more control over their environment or their circumstances | to gain more control over their own environment or or circumstances. | Try to exert more control control over their environment or circumstances. | TBD |
+| 3 | If the kids want to eat anything, let them eat it. | some victims wounded and missings reported that | media and injured people were sent sent to report to them. | There was a wounded messenger and someone to report to Hue. | TBD |
+| 4 | Therefore, divide the feng land into five parts. | therefore divide the soil into five parts | , they divided the land into five plots. | Therefore, divide the land land into five. | TBD |
+| 5 | They consider me a future friend; after that, I got another pen name: Ant. | so that they can be like their true friends in the future i vell added a more title na na little ants in the future | them to be friends in the future. How can I make a piece a piece? | So they can compare in the future future. How can I create a sword sign? | TBD |
+| 6 | Continue eating and watch as the heavy drinkers compete in drinking contests. | continue to enjoy meals and watch the high ranking seniors compete against each other | and and watch the tall players compete up to with each other. | Continue dancing and and watch the tall players compete against each other. | TBD |
+| 7 | I wonder if there’s anything wrong with the junior manager. | i wonder what the former manager is doing | , there’s no problem with anything running the business. | I have no idea what’s wrong with the manager. | TBD |
+| 8 | But it doesn’t mean they’re husband and wife yet. | but it s not a desperate meaning yet | , but it’s not a mere of righteousness at all. | But it’s not that it’s meaningless at all. | TBD |
+| 9 | Those who give are much happier. | those who give it away will be much happier than others | will be much happier people. | The Wait will be much happier. | TBD |
+| 10 | Having been enamored with the beautiful queen since before. | who has fallen for the beautiful queen before | evokes the longing of the beautiful flowers from before. | It gives me the scent of the beautiful flower before. | TBD |
+| 11 | I always feel that this person’s recognition is extremely valuable to me. | additionally it will refuse to enter if found with a criminal record charge at the border | , they refuse to interfere if they identify the criminal victim in the. | Additionally, they refuse to interfere if they identify the suspect on the border. | TBD |
+| 12 | Because of that kid, my family had to accept her as a daughter-in-law. | perform excellently compared to their competitors | ing compared to the competitors of the competitors; it’s a well-of thing. | It’s much better than the competitors, and it’’s better to better. | TBD |
+| 13 | The group’s YouTube channel has gained more popularity. | the group s youtube channel has received a lot of love | ’s drug to receive received much more affection. | The group’s drug has received more affection. | TBD |
+| 14 | Hey, Sian, I love her and I want to marry her. | listen siam i love nita and i want to marry her | , I, I, N, and I want to marry her. | Hey, I love Nita, and I want to marry her. | TBD |
+| 15 | The pass showcased the English midfielder’s all-round ability | on may 30 the german national defense minister | 30: German Minister of Defense Defense, Minister | May 30, German Minister of Public Defense | TBD |
+| 16 | If you do what others do, you’ll only get what others have. | if you follow what the others do you ll only get what others have | follows what others do, you you’ll only get what others have. | If you do what others do, you will only get what you others have. | TBD |
+| 17 | Probably she won’t eat it; you guys go ahead and eat. | i m not afraid of you at all | , I don’t eat. Mom Mom, I eat eat. | Dad, don’t eat, Mom. Don’t eat. | TBD |
+| 18 | Clearly, this has had a great effect. | clearly this has had a great effect on it | , this has made a great impact. | Clearly, this has brought great profits. | TBD |
+| 19 | Just as dawn broke and filial piety returned, the King of Zhao had died. | at dawn when the filialen returned the million king was dead | in the dawn morning of the emperor returning, the the million king died. | At dawn, when the filial Huệ returned, the king had died. | TBD |
+| 20 | People rummaged through the corpses of Muslims who had been brutally killed to see if their jackets or shoes were better than theirs. | people searched for mosss who who who killed them were fier brutally to see whether their jacket or their shoes were better than them or not | police who killed the dead bodies brutally to to see whether they’re their clothes or their shoes than than themselves or not. | Everyone searched for the humans who killed them brutally to see whether their clothes, clothes, or shoes were their their better than not. | TBD |
 
 ## Run Settings
 

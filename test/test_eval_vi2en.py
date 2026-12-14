@@ -14,7 +14,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
-from transformers import ModernBertConfig, PreTrainedTokenizerFast
+from transformers import ModernBertConfig, PreTrainedTokenizerFast, XLMRobertaConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts" / "model-manager"
@@ -22,6 +22,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from eval_vi2en import (
+    _finalize_output,
     compute_bleu_scores,
     compute_chrfpp,
     compute_cut_rate,
@@ -33,6 +34,7 @@ from eval_vi2en import (
     has_repeated_ngram,
     load_model_and_tokenizer,
     normalize_text,
+    resolve_prefix_tokens,
     run_evaluation,
 )
 from make_vi2en_report import _load_run, build_report_markdown
@@ -380,3 +382,399 @@ def test_eval_vi2en_tiny_pruned_checkpoint_on_test_data(tmp_path: Path):
         assert 0.0 <= summary["repeat_3gram_rate"] <= 1.0
         assert 0.0 <= summary["non_latin_rate"] <= 1.0
         assert summary["avg_time_per_sample_sec"] >= 0.0
+
+
+def _build_offline_xlmr_tokenizer(extra_words: list[str]) -> PreTrainedTokenizerFast:
+    """Build a download-free legacy-style WordLevel tokenizer with ``<vi_en>``."""
+    special_tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "<mask>", DEFAULT_TASK_TOKEN]
+    vocab: dict[str, int] = {tok: idx for idx, tok in enumerate(special_tokens)}
+    for word in extra_words:
+        if word not in vocab:
+            vocab[word] = len(vocab)
+
+    payload = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": [
+            {
+                "id": idx,
+                "content": tok,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            }
+            for idx, tok in enumerate(special_tokens)
+        ],
+        "normalizer": None,
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": None,
+        "decoder": None,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"},
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as tmp:
+        json.dump(payload, tmp)
+        tmp.flush()
+        return PreTrainedTokenizerFast(
+            tokenizer_file=tmp.name,
+            bos_token="<bos>",
+            eos_token="<eos>",
+            unk_token="<unk>",
+            pad_token="<pad>",
+            mask_token="<mask>",
+            additional_special_tokens=[DEFAULT_TASK_TOKEN],
+        )
+
+
+def _make_tiny_mmbert_model(tok: PrunedTokenizer) -> DiscreteDiffusionModel:
+    """Instantiate a tiny offline ModernBERT DiscreteDiffusionModel."""
+    mb_cfg = ModernBertConfig(
+        vocab_size=len(tok),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        pad_token_id=tok.pad_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        mask_token_id=tok.mask_token_id,
+        unk_token_id=tok.unk_token_id,
+        cls_token_id=tok.bos_token_id,
+        sep_token_id=tok.eos_token_id,
+        tie_word_embeddings=True,
+        max_position_embeddings=128,
+        embedding_dropout=0.0,
+        attention_dropout=0.0,
+        mlp_dropout=0.0,
+    )
+    config = DiscreteDiffusionConfig(
+        backbone_config=mb_cfg.to_dict(),
+        dataset_type="vi2en_mmbert",
+        audio_encoder_name="UsefulSensors/moonshine-streaming-tiny",
+        pretrained_audio_encoder=False,
+        audio_fusion_strategy="prefix",
+        tokenizer_type="pruned",
+        use_modality_embedding=True,
+        use_train_buffer=True,
+        train_buffer_ratio=0.25,
+        train_buffer_min=4,
+        mask_token_id=tok.mask_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    with patch(
+        "transformers.MoonshineStreamingModel",
+        side_effect=lambda *a, **kw: _TinyMoonshineModel(),
+    ):
+        return DiscreteDiffusionModel(config).eval()
+
+
+def _make_tiny_legacy_xlmr_model(
+    tok: PreTrainedTokenizerFast,
+) -> DiscreteDiffusionModel:
+    """Instantiate a tiny offline legacy XLM-R DiscreteDiffusionModel."""
+    xlmr_cfg = XLMRobertaConfig(
+        vocab_size=len(tok),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        pad_token_id=tok.pad_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        type_vocab_size=1,
+        max_position_embeddings=128,
+    )
+    config = DiscreteDiffusionConfig(
+        backbone_config=xlmr_cfg.to_dict(),
+        dataset_type="speech_translation_multitask",
+        audio_encoder_name="UsefulSensors/moonshine-streaming-tiny",
+        pretrained_audio_encoder=False,
+        audio_fusion_strategy="prefix",
+        tokenizer_type="auto",
+        use_modality_embedding=False,
+        use_train_buffer=False,
+        mask_token_id=tok.mask_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    with patch(
+        "transformers.MoonshineStreamingModel",
+        side_effect=lambda *a, **kw: _TinyMoonshineModel(),
+    ):
+        return DiscreteDiffusionModel(config).eval()
+
+
+def test_resolve_prefix_tokens_mmbert_vs_legacy_xlmr():
+    """Verify mmBERT uses [<vi_en>, BOS] matching training while legacy v1 uses [BOS, <vi_en>]."""
+    import random
+
+    from data.vi2en_mmbert import StreamingVi2EnMmBertDataset
+
+    words = ["Therefore", "divide", "the", "land"]
+    pruned_tok = _build_offline_pruned_tokenizer(words)
+    mmbert_model = _make_tiny_mmbert_model(pruned_tok)
+    vi_en_id = pruned_tok.convert_tokens_to_ids(DEFAULT_TASK_TOKEN)
+
+    assert resolve_prefix_tokens(mmbert_model, pruned_tok) == [
+        vi_en_id,
+        pruned_tok.bos_token_id,
+    ]
+
+    # Confirm exact parity with StreamingVi2EnMmBertDataset._process_row prefix layout.
+    ds = StreamingVi2EnMmBertDataset(
+        args=SimpleNamespace(max_length=64),
+        hf_dataset=[],
+        tokenizer=pruned_tok,
+        vi_en_token_id=vi_en_id,
+        is_train=False,
+        use_train_buffer=False,
+    )
+    sample = ds._process_row(
+        {
+            "embedding_bytes": np.ones((4, 16), dtype=np.float16).tobytes(),
+            "shape": [4, 16],
+            "audio_length": 4,
+            "en_input_ids": pruned_tok.encode(
+                "Therefore divide the land", add_special_tokens=False
+            ),
+            "vi_text": "vi",
+            "vi_syllable_count": 1,
+        },
+        sample_counter=1,
+        rng=random.Random(0),
+    )
+    assert sample is not None
+    assert sample["source"][:2].tolist() == resolve_prefix_tokens(
+        mmbert_model, pruned_tok
+    )
+
+    # Legacy XLM-R v1 must retain [BOS, <vi_en>].
+    xlmr_tok = _build_offline_xlmr_tokenizer(words)
+    xlmr_model = _make_tiny_legacy_xlmr_model(xlmr_tok)
+    assert resolve_prefix_tokens(xlmr_model, xlmr_tok) == [
+        xlmr_tok.bos_token_id,
+        xlmr_tok.convert_tokens_to_ids(DEFAULT_TASK_TOKEN),
+    ]
+
+
+def test_eval_vi2en_canvas_indexing_and_leading_token_alignment():
+    """Verify slot-0/1 prefix alignment and slot-2 leading-token decoding in run_evaluation."""
+    words = ["Therefore", "divide", "the", "land"]
+    pruned_tok = _build_offline_pruned_tokenizer(words)
+    mmbert_model = _make_tiny_mmbert_model(pruned_tok)
+    vi_en_id = pruned_tok.convert_tokens_to_ids(DEFAULT_TASK_TOKEN)
+    expected_ids = pruned_tok.encode(
+        "Therefore divide the land", add_special_tokens=False
+    )
+
+    captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def _scripted_denoise(decoder_out, partial_mask, **kwargs):
+        captured.append((decoder_out.output_tokens.clone(), partial_mask.clone()))
+        out = decoder_out.output_tokens.clone()
+        # Fill generated slots starting at index 2, preserving prefix at [0, 1].
+        out[0, 2 : 2 + len(expected_ids)] = torch.tensor(expected_ids, dtype=out.dtype)
+        out[0, 2 + len(expected_ids)] = pruned_tok.eos_token_id
+        return decoder_out._replace(
+            output_tokens=out,
+            output_masks=torch.zeros_like(out, dtype=torch.bool),
+            step=decoder_out.max_step,
+        )
+
+    rows = [
+        {
+            "audio": {"array": np.zeros(1600, dtype=np.float32)},
+            "english": "Therefore divide the land",
+        }
+    ]
+    with patch.object(mmbert_model, "denoise_step", side_effect=_scripted_denoise):
+        _, details = run_evaluation(
+            model=mmbert_model,
+            tokenizer=pruned_tok,
+            feature_extractor=_DummyFeatureExtractor(),
+            rows=rows,
+            device="cpu",
+            batch_size=1,
+            iterations=1,
+            length_mode="oracle",
+            show_progress=False,
+        )
+
+    init_canvas, init_partial = captured[0]
+    assert init_canvas[0, :2].tolist() == [vi_en_id, pruned_tok.bos_token_id]
+    assert init_partial[0, :2].tolist() == [True, True]
+    assert not init_partial[0, 2:].any()
+    assert init_canvas[0, 2:].eq(pruned_tok.mask_token_id).all()
+    assert details["hyps"] == ["Therefore divide the land"]
+    assert details["lengths"] == [len(expected_ids)]
+
+    # Verify _finalize_output preserves slot 2 and stops at first EOS.
+    text, gen_len, is_cut = _finalize_output(
+        torch.tensor(
+            [vi_en_id, pruned_tok.bos_token_id, *expected_ids, pruned_tok.eos_token_id]
+        ),
+        torch.tensor([True, True, False, False, False, False, False]),
+        active_len=7,
+        tokenizer=pruned_tok,
+    )
+    assert text == "Therefore divide the land"
+    assert gen_len == len(expected_ids)
+    assert is_cut is False
+
+    # Verify legacy XLM-R v1 still uses [BOS, <vi_en>] and keeps slot 2.
+    xlmr_tok = _build_offline_xlmr_tokenizer(words)
+    xlmr_model = _make_tiny_legacy_xlmr_model(xlmr_tok)
+    xlmr_ids = xlmr_tok.encode("Therefore divide the land", add_special_tokens=False)
+    xlmr_captured: list[torch.Tensor] = []
+
+    def _scripted_xlmr_denoise(decoder_out, partial_mask, **kwargs):
+        xlmr_captured.append(decoder_out.output_tokens.clone())
+        out = decoder_out.output_tokens.clone()
+        out[0, 2 : 2 + len(xlmr_ids)] = torch.tensor(xlmr_ids, dtype=out.dtype)
+        return decoder_out._replace(
+            output_tokens=out,
+            output_masks=torch.zeros_like(out, dtype=torch.bool),
+            step=decoder_out.max_step,
+        )
+
+    with patch.object(xlmr_model, "denoise_step", side_effect=_scripted_xlmr_denoise):
+        _, xlmr_details = run_evaluation(
+            model=xlmr_model,
+            tokenizer=xlmr_tok,
+            feature_extractor=_DummyFeatureExtractor(),
+            rows=rows,
+            device="cpu",
+            batch_size=1,
+            iterations=1,
+            length_mode="oracle",
+            show_progress=False,
+        )
+    assert xlmr_captured[0][0, :2].tolist() == [
+        xlmr_tok.bos_token_id,
+        xlmr_tok.convert_tokens_to_ids(DEFAULT_TASK_TOKEN),
+    ]
+    assert xlmr_details["hyps"] == ["Therefore divide the land"]
+
+
+def test_precomputed_vs_live_audio_feature_parity():
+    """Verify live Moonshine encoding and precomputed audio embeddings yield matching logits."""
+
+    class _DeterministicMoonshineEncoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = _TinyAudioConfig(hidden_size=16)
+            self.conv = nn.Conv1d(1, 16, kernel_size=80, stride=80, bias=False)
+            with torch.no_grad():
+                nn.init.ones_(self.conv.weight)
+                self.conv.weight.mul_(0.01)
+
+        def forward(self, x: torch.Tensor, attention_mask: torch.Tensor | None = None):
+            feats = self.conv(x.unsqueeze(1)).transpose(1, 2)
+            if attention_mask is None:
+                attn = torch.ones(feats.size(0), feats.size(1), dtype=torch.long)
+            else:
+                attn = (
+                    attention_mask.view(x.size(0), feats.size(1), 80).any(dim=-1).long()
+                )
+
+            class _Out:
+                last_hidden_state = feats
+                attention_mask = attn
+
+            return _Out()
+
+    class _DeterministicMoonshineWrapper:
+        def __init__(self) -> None:
+            self.encoder = _DeterministicMoonshineEncoder()
+
+    tok = _build_offline_pruned_tokenizer(["hello", "world"])
+    mb_cfg = ModernBertConfig(
+        vocab_size=len(tok),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        pad_token_id=tok.pad_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        mask_token_id=tok.mask_token_id,
+        unk_token_id=tok.unk_token_id,
+        cls_token_id=tok.bos_token_id,
+        sep_token_id=tok.eos_token_id,
+        tie_word_embeddings=True,
+        max_position_embeddings=128,
+        embedding_dropout=0.0,
+        attention_dropout=0.0,
+        mlp_dropout=0.0,
+    )
+    dlm_cfg = DiscreteDiffusionConfig(
+        backbone_config=mb_cfg.to_dict(),
+        dataset_type="vi2en_mmbert",
+        audio_encoder_name="UsefulSensors/moonshine-streaming-tiny",
+        pretrained_audio_encoder=False,
+        audio_fusion_strategy="prefix",
+        tokenizer_type="pruned",
+        use_modality_embedding=True,
+        use_train_buffer=True,
+        mask_token_id=tok.mask_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    with patch(
+        "transformers.MoonshineStreamingModel",
+        side_effect=lambda *a, **kw: _DeterministicMoonshineWrapper(),
+    ):
+        model = DiscreteDiffusionModel(dlm_cfg).eval()
+
+    # Build variable-length raw audio padded to a multiple of 80 as in eval_vi2en.py.
+    wav_a = torch.linspace(-0.5, 0.5, 240)
+    wav_b = torch.linspace(-0.2, 0.2, 160)
+    raw_audio = torch.zeros(2, 240)
+    raw_mask = torch.zeros(2, 240, dtype=torch.long)
+    raw_audio[0, :240] = wav_a
+    raw_audio[1, :160] = wav_b
+    raw_mask[0, :240] = 1
+    raw_mask[1, :160] = 1
+
+    with torch.no_grad():
+        enc_out = model.audio_encoder(raw_audio, attention_mask=raw_mask)
+        precomp_embeds = enc_out.last_hidden_state
+        precomp_mask = enc_out.attention_mask
+
+    vi_en_id = tok.convert_tokens_to_ids(DEFAULT_TASK_TOKEN)
+    canvas = torch.tensor(
+        [
+            [vi_en_id, tok.bos_token_id, tok.mask_token_id, tok.mask_token_id],
+            [vi_en_id, tok.bos_token_id, tok.mask_token_id, tok.pad_token_id],
+        ],
+        dtype=torch.long,
+    )
+    partial_mask = torch.tensor(
+        [[True, True, False, False], [True, True, False, False]]
+    )
+    text_attn = canvas.ne(tok.pad_token_id).int()
+
+    with torch.no_grad():
+        logits_live = model(
+            canvas,
+            partial_mask,
+            attention_mask=text_attn,
+            audio_features=raw_audio,
+            audio_attention_mask=raw_mask,
+        )
+        logits_precomp = model(
+            canvas,
+            partial_mask,
+            attention_mask=text_attn,
+            precomputed_audio_embeds=precomp_embeds,
+            precomputed_audio_mask=precomp_mask,
+        )
+
+    assert logits_live.shape == logits_precomp.shape
+    torch.testing.assert_close(logits_live, logits_precomp, atol=1e-5, rtol=1e-5)

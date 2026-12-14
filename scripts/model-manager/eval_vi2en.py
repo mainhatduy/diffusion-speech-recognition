@@ -413,6 +413,46 @@ def load_model_and_tokenizer(
     return model, tokenizer, config, is_pruned
 
 
+def resolve_prefix_tokens(model: DiscreteDiffusionModel, tokenizer: Any) -> list[int]:
+    """Resolve prompt prefix token IDs matching the model's training layout.
+
+    ``StreamingVi2EnMmBertDataset`` places ``<vi_en>`` before ``BOS``
+    (``[<vi_en>, BOS]``) for pruned ModernBERT / ``vi2en_mmbert`` models,
+    whereas legacy XLM-RoBERTa multitask checkpoints (``v1``) place ``BOS``
+    before ``<vi_en>`` (``[BOS, <vi_en>]``).
+
+    Args:
+        model: Loaded ``DiscreteDiffusionModel`` instance.
+        tokenizer: Tokenizer (standard HF or ``PrunedTokenizer``).
+
+    Returns:
+        Two-element list of prefix token IDs ``[pos0_id, pos1_id]``.
+
+    Raises:
+        RuntimeError: If ``bos_token_id`` or ``<vi_en>`` is missing from ``tokenizer``.
+    """
+    bos_id = tokenizer.bos_token_id
+    if bos_id is None:
+        raise RuntimeError("Tokenizer is missing bos_token_id.")
+    task_id = tokenizer.convert_tokens_to_ids(ENGLISH_TASK_TOKEN)
+    if task_id is None or task_id == tokenizer.unk_token_id:
+        raise RuntimeError(
+            f"Task token '{ENGLISH_TASK_TOKEN}' was not found in tokenizer vocab."
+        )
+
+    cfg = getattr(model, "config", None)
+    adapter = getattr(model, "backbone_adapter", None)
+    is_mmbert_vi2en = (
+        isinstance(tokenizer, PrunedTokenizer)
+        or getattr(cfg, "tokenizer_type", "auto") == "pruned"
+        or getattr(cfg, "dataset_type", "") == "vi2en_mmbert"
+        or (adapter is not None and getattr(adapter, "model_type", "") == "modernbert")
+    )
+    return (
+        [int(task_id), int(bos_id)] if is_mmbert_vi2en else [int(bos_id), int(task_id)]
+    )
+
+
 def _build_canvases(
     *,
     model: DiscreteDiffusionModel,
@@ -432,7 +472,8 @@ def _build_canvases(
         tokenizer: Tokenizer (standard HF or ``PrunedTokenizer``).
         batch_rows: Sample rows containing ``"english"`` references.
         batch_durations: Audio durations in seconds for each row.
-        prefix: Prompt prefix token IDs (e.g., ``[bos_id, task_id]``).
+        prefix: Prompt prefix token IDs (e.g., ``[task_id, bos_id]`` for mmBERT
+            or ``[bos_id, task_id]`` for legacy v1).
         length_mode: One of ``"oracle"``, ``"predicted"``, or ``"syllable"``.
         length_beam: Beam size when ``length_mode == "predicted"``.
         max_length: Maximum canvas length for ``"syllable"`` mode.
@@ -603,8 +644,7 @@ def run_evaluation(
     eos_id = tokenizer.eos_token_id
     mask_id = tokenizer.mask_token_id
     pad_id = tokenizer.pad_token_id
-    task_id = tokenizer.convert_tokens_to_ids(ENGLISH_TASK_TOKEN)
-    prefix = [bos_id, task_id]
+    prefix = resolve_prefix_tokens(model, tokenizer)
 
     refs: list[str] = []
     hyps: list[str] = []

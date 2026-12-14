@@ -23,6 +23,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from eval_vi2en import (
     _finalize_output,
+    align_fleurs_vi2en_records,
+    compute_adjacent_repeat_rate,
     compute_bleu_scores,
     compute_chrfpp,
     compute_cut_rate,
@@ -30,8 +32,12 @@ from eval_vi2en import (
     compute_metrics,
     compute_non_latin_rate,
     compute_repeat_rate,
+    count_vi_syllables,
+    evaluate_syllable_length_on_rows,
+    has_adjacent_repeat,
     has_non_latin_char,
     has_repeated_ngram,
+    load_fleurs_vi2en_split,
     load_model_and_tokenizer,
     normalize_text,
     resolve_prefix_tokens,
@@ -919,3 +925,212 @@ def test_eval_vi2en_predicted_syllable_length_mode_end_to_end():
     assert beam_partial[0].tolist() == [True, True] + [False] * 11
     assert beam_details["hyps"] == ["Therefore divide the land"]
     assert beam_details["cut_flags"] == [False]
+
+
+def test_adjacent_and_2gram_repeat_metrics():
+    """Verify repeat_1gram_adj_rate and repeat_2gram_rate edge cases."""
+    assert has_adjacent_repeat("and and") is True
+    assert has_adjacent_repeat("Continue the dance and and watch.") is True
+    assert has_adjacent_repeat("The tobacco company,, etc.") is True
+    assert has_adjacent_repeat("Dad won't eat eat; Mom") is True
+    assert has_adjacent_repeat("Yes, yes! Wait... really?") is False
+    assert has_adjacent_repeat("Clean English sentence.") is False
+
+    hyps = [
+        "the the quick fox",
+        "company,, 1929",
+        "one two one two",
+        "no repeats here",
+    ]
+    assert compute_adjacent_repeat_rate(hyps) == pytest.approx(0.5)
+    assert compute_repeat_rate(hyps, n=2) == pytest.approx(0.25)
+    assert compute_adjacent_repeat_rate([]) == 0.0
+
+    metrics = compute_metrics(
+        hyps,
+        ["the quick fox", "company 1929", "one two", "no repeats here"],
+        timed_times=[0.01, 0.02, 0.03, 0.04],
+        timed_audio_durations=[1.0, 1.0, 1.0, 1.0],
+    )
+    assert metrics["repeat_1gram_adj_rate"] == pytest.approx(0.5)
+    assert metrics["repeat_2gram_rate"] == pytest.approx(0.25)
+    assert metrics["latency_p50_ms"] == pytest.approx(25.0)
+    assert metrics["latency_p95_ms"] > metrics["latency_p50_ms"]
+
+
+def test_fleurs_vi2en_alignment_dedup_and_cache(tmp_path: Path):
+    """Verify FLEURS en_us deduplication, vi_vn join, integrity stats, and cache roundtrip."""
+    sample_mp3 = PROJECT_ROOT / "test" / "test_data" / "test_sample.mp3"
+    raw_mp3 = sample_mp3.read_bytes()
+
+    # Duplicate en_us ID=10 across speakers, plus ID=20; unmatched ID=99 in vi_vn; empty audio row ID=30.
+    en_rows = [
+        {"id": 10, "raw_transcription": "Hello world.", "transcription": "hello world"},
+        {"id": 10, "raw_transcription": "Hello world.", "transcription": "hello world"},
+        {
+            "id": 20,
+            "raw_transcription": "Good morning!",
+            "transcription": "good morning",
+        },
+        {
+            "id": 30,
+            "raw_transcription": "Empty audio row.",
+            "transcription": "empty audio row",
+        },
+    ]
+    vi_rows = [
+        {
+            "id": 10,
+            "audio": {"bytes": raw_mp3, "path": "10_a.wav"},
+            "raw_transcription": "Xin chào thế giới.",
+            "transcription": "xin chào thế giới",
+        },
+        {
+            "id": 10,
+            "audio": {"bytes": raw_mp3, "path": "10_b.wav"},
+            "raw_transcription": "Xin chào thế giới.",
+            "transcription": "xin chào thế giới",
+        },
+        {
+            "id": 20,
+            "audio": {"bytes": raw_mp3, "path": "20_a.wav"},
+            "raw_transcription": "",
+            "transcription": "chào buổi sáng",
+        },
+        {
+            "id": 30,
+            "audio": {"bytes": b"", "path": "30.wav"},
+            "raw_transcription": "Không có âm thanh",
+            "transcription": "",
+        },
+        {
+            "id": 99,
+            "audio": {"bytes": raw_mp3, "path": "99.wav"},
+            "raw_transcription": "Không khớp",
+            "transcription": "",
+        },
+    ]
+
+    aligned, stats = align_fleurs_vi2en_records(
+        vi_rows, en_rows, split="validation", decode_audio=True
+    )
+    assert len(aligned) == 3
+    assert [r["id"] for r in aligned] == [10, 10, 20]
+    assert aligned[0]["english"] == "Hello world."
+    assert aligned[0]["vietnamese"] == "Xin chào thế giới."
+    assert (
+        aligned[0]["vi_syllable_count"] == count_vi_syllables("Xin chào thế giới.") == 4
+    )
+    assert aligned[2]["vietnamese"] == "chào buổi sáng"
+
+    assert stats["unique_en_ids"] == 3
+    assert stats["retained_utterances"] == 3
+    assert stats["retained_unique_ids"] == 2
+    assert stats["matched_rate_of_retained"] == pytest.approx(1.0)
+    assert stats["empty_audio_rows"] == 1
+    assert stats["unmatched_rows"] == 1
+    assert stats["audio_duration_min_sec"] > 0.0
+    assert len(stats["spot_check_samples"]) == 3
+
+    # Write cache and verify reload works without any network access.
+    from eval_vi2en import _write_fleurs_cache
+
+    _write_fleurs_cache(
+        tmp_path / "validation.parquet",
+        tmp_path / "validation_stats.json",
+        aligned,
+        stats,
+    )
+    cached_rows, cached_stats = load_fleurs_vi2en_split(
+        "validation", cache_dir=tmp_path
+    )
+    assert len(cached_rows) == 3
+    assert cached_rows[0]["english"] == "Hello world."
+    assert cached_stats["retained_utterances"] == 3
+
+
+def test_evaluate_syllable_length_on_rows():
+    """Verify SyllableLengthPredictor evaluation reports MAE and buffer coverage."""
+    words = ["Therefore", "divide", "the", "land"]
+    tok = _build_offline_pruned_tokenizer(words)
+    mb_cfg = ModernBertConfig(
+        vocab_size=len(tok),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        pad_token_id=tok.pad_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        mask_token_id=tok.mask_token_id,
+        unk_token_id=tok.unk_token_id,
+        cls_token_id=tok.bos_token_id,
+        sep_token_id=tok.eos_token_id,
+        tie_word_embeddings=True,
+        max_position_embeddings=128,
+        embedding_dropout=0.0,
+        attention_dropout=0.0,
+        mlp_dropout=0.0,
+    )
+    cfg = DiscreteDiffusionConfig(
+        backbone_config=mb_cfg.to_dict(),
+        dataset_type="vi2en_mmbert",
+        audio_encoder_name="UsefulSensors/moonshine-streaming-tiny",
+        pretrained_audio_encoder=False,
+        audio_fusion_strategy="prefix",
+        tokenizer_type="pruned",
+        use_modality_embedding=True,
+        use_train_buffer=True,
+        skip_legacy_length_head=True,
+        length_mode="syllable",
+        max_syllables=16,
+        max_target_len=16,
+        syllable_length_nhead=4,
+        syllable_length_dropout=0.0,
+        infer_buffer_ratio=0.2,
+        infer_buffer_min=3,
+        mask_token_id=tok.mask_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    with patch(
+        "transformers.MoonshineStreamingModel",
+        side_effect=lambda *a, **kw: _TinyMoonshineModel(),
+    ):
+        model = DiscreteDiffusionModel(cfg).eval()
+
+    with torch.no_grad():
+        model.syllable_length_predictor.syllable_cls_head.weight.zero_()
+        model.syllable_length_predictor.syllable_cls_head.bias.fill_(-20.0)
+        model.syllable_length_predictor.syllable_cls_head.bias[3] = 20.0
+        model.syllable_length_predictor.en_length_head[-1].weight.zero_()
+        model.syllable_length_predictor.en_length_head[-1].bias.fill_(-20.0)
+        model.syllable_length_predictor.en_length_head[-1].bias[4] = 20.0
+
+    rows = [
+        {
+            "audio": {"array": np.zeros(1600, dtype=np.float32)},
+            "vietnamese": "Do đó chia đất",
+            "english": "Therefore divide the land",
+        },
+        {
+            "audio": {"array": np.zeros(1600, dtype=np.float32)},
+            "vietnamese": "chia đất",
+            "english": "divide land",
+        },
+    ]
+    lp_stats = evaluate_syllable_length_on_rows(
+        model=model,
+        tokenizer=tok,
+        feature_extractor=_DummyFeatureExtractor(),
+        rows=rows,
+        device="cpu",
+        batch_size=2,
+    )
+    assert lp_stats is not None
+    assert lp_stats["num_samples"] == 2
+    assert lp_stats["syl_mae"] == pytest.approx(1.0)
+    assert lp_stats["en_mae"] == pytest.approx(1.0)
+    assert lp_stats["calibrated_coverage"] == pytest.approx(1.0)
+    assert lp_stats["calibrated_mean_wasted_slots"] == pytest.approx(4.0)

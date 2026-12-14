@@ -778,3 +778,144 @@ def test_precomputed_vs_live_audio_feature_parity():
 
     assert logits_live.shape == logits_precomp.shape
     torch.testing.assert_close(logits_live, logits_precomp, atol=1e-5, rtol=1e-5)
+
+
+def test_eval_vi2en_predicted_syllable_length_mode_end_to_end():
+    """Verify eval_vi2en passes raw audio to SyllableLengthPredictor with [<vi_en>, BOS] and buffer."""
+    words = ["Therefore", "divide", "the", "land"]
+    tok = _build_offline_pruned_tokenizer(words)
+    vi_en_id = tok.convert_tokens_to_ids(DEFAULT_TASK_TOKEN)
+    expected_ids = tok.encode("Therefore divide the land", add_special_tokens=False)
+
+    mb_cfg = ModernBertConfig(
+        vocab_size=len(tok),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        pad_token_id=tok.pad_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        mask_token_id=tok.mask_token_id,
+        unk_token_id=tok.unk_token_id,
+        cls_token_id=tok.bos_token_id,
+        sep_token_id=tok.eos_token_id,
+        tie_word_embeddings=True,
+        max_position_embeddings=128,
+        embedding_dropout=0.0,
+        attention_dropout=0.0,
+        mlp_dropout=0.0,
+    )
+    config = DiscreteDiffusionConfig(
+        backbone_config=mb_cfg.to_dict(),
+        dataset_type="vi2en_mmbert",
+        audio_encoder_name="UsefulSensors/moonshine-streaming-tiny",
+        pretrained_audio_encoder=False,
+        audio_fusion_strategy="prefix",
+        tokenizer_type="pruned",
+        use_modality_embedding=True,
+        use_train_buffer=True,
+        skip_legacy_length_head=True,
+        length_mode="syllable",
+        max_syllables=16,
+        max_target_len=16,
+        syllable_length_nhead=4,
+        syllable_length_dropout=0.0,
+        infer_buffer_ratio=0.2,
+        infer_buffer_min=3,
+        mask_token_id=tok.mask_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    with patch(
+        "transformers.MoonshineStreamingModel",
+        side_effect=lambda *a, **kw: _TinyMoonshineModel(),
+    ):
+        model = DiscreteDiffusionModel(config).eval()
+
+    # Force SyllableLengthPredictor top-2 English length logits to [4, 6].
+    # With ratio=0.2, min=3:
+    #   beam 0: pred=4 -> ceil(4 * 1.2) + 3 = 5 + 3 = 8 canvas slots -> total 2 + 8 = 10
+    #   beam 1: pred=6 -> ceil(6 * 1.2) + 3 = 8 + 3 = 11 canvas slots -> total 2 + 11 = 13
+    with torch.no_grad():
+        model.syllable_length_predictor.en_length_head[-1].weight.zero_()
+        model.syllable_length_predictor.en_length_head[-1].bias.fill_(-20.0)
+        model.syllable_length_predictor.en_length_head[-1].bias[4] = 20.0
+        model.syllable_length_predictor.en_length_head[-1].bias[6] = 10.0
+
+    captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def _scripted_denoise(decoder_out, partial_mask, **kwargs):
+        captured.append((decoder_out.output_tokens.clone(), partial_mask.clone()))
+        assert kwargs.get("audio_features") is not None
+        assert kwargs.get("audio_attention_mask") is not None
+        out = decoder_out.output_tokens.clone()
+        scores = torch.zeros_like(out, dtype=torch.float32)
+        for row_idx in range(out.size(0)):
+            out[row_idx, 2 : 2 + len(expected_ids)] = torch.tensor(
+                expected_ids, dtype=out.dtype
+            )
+            out[row_idx, 2 + len(expected_ids) :] = tok.eos_token_id
+            scores[row_idx] = -0.5 if row_idx % 2 == 0 else -0.1
+        return decoder_out._replace(
+            output_tokens=out,
+            output_scores=scores,
+            output_masks=torch.zeros_like(out, dtype=torch.bool),
+            step=decoder_out.max_step,
+        )
+
+    rows = [
+        {
+            "audio": {"array": np.zeros(1600, dtype=np.float32)},
+            "english": "Therefore divide the land",
+        }
+    ]
+    # 1. length_beam=1 -> 2 prefix + 8 canvas = 10
+    with patch.object(model, "denoise_step", side_effect=_scripted_denoise):
+        summary, details = run_evaluation(
+            model=model,
+            tokenizer=tok,
+            feature_extractor=_DummyFeatureExtractor(),
+            rows=rows,
+            device="cpu",
+            batch_size=1,
+            iterations=1,
+            length_mode="predicted",
+            length_beam=1,
+            show_progress=False,
+        )
+
+    init_tokens, init_partial = captured[0]
+    assert init_tokens.shape == (1, 2 + 8)
+    assert init_tokens[0, :2].tolist() == [vi_en_id, tok.bos_token_id]
+    assert init_partial[0, :2].tolist() == [True, True]
+    assert not init_partial[0, 2:].any()
+    assert init_tokens[0, 2:].eq(tok.mask_token_id).all()
+    assert details["hyps"] == ["Therefore divide the land"]
+    assert details["cut_flags"] == [False]
+    assert summary["cut_rate"] == 0.0
+
+    # 2. length_beam=2 -> beams of length 10 (padded to 13) and 13
+    captured.clear()
+    with patch.object(model, "denoise_step", side_effect=_scripted_denoise):
+        _, beam_details = run_evaluation(
+            model=model,
+            tokenizer=tok,
+            feature_extractor=_DummyFeatureExtractor(),
+            rows=rows,
+            device="cpu",
+            batch_size=1,
+            iterations=1,
+            length_mode="predicted",
+            length_beam=2,
+            show_progress=False,
+        )
+    beam_tokens, beam_partial = captured[0]
+    assert beam_tokens.shape == (2, 2 + 11)
+    assert beam_tokens[0, :2].tolist() == [vi_en_id, tok.bos_token_id]
+    assert beam_tokens[0, 2:10].eq(tok.mask_token_id).all()
+    assert beam_tokens[0, 10:].eq(tok.pad_token_id).all()
+    assert beam_partial[0].tolist() == [True, True] + [False] * 11
+    assert beam_details["hyps"] == ["Therefore divide the land"]
+    assert beam_details["cut_flags"] == [False]

@@ -1824,15 +1824,39 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
         Returns:
             Tuple of ``(pred_en_lens, true_en_lens)`` integer numpy arrays.
         """
+        _, _, pred_en, true_en = self._collect_full_length_predictions(dataset)
+        return pred_en, true_en
+
+    @torch.no_grad()
+    def _collect_full_length_predictions(
+        self, dataset: Dataset
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Collect predicted and true syllable + English token counts over ``dataset``."""
         raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
         was_training = raw_model.training
         raw_model.eval()
         predictor = raw_model.syllable_length_predictor
         pred_dtype = next(predictor.parameters()).dtype
 
-        dataloader = self.get_eval_dataloader(dataset)
-        pred_list: list[np.ndarray] = []
-        true_list: list[np.ndarray] = []
+        # Build a dedicated DataLoader so Trainer._eval_dataloaders persistent-worker
+        # caching never replays a capped periodic eval dataset for full dev/val splits.
+        num_workers = int(getattr(self.args, "dataloader_num_workers", 0))
+        dl_kwargs: dict[str, Any] = {
+            "batch_size": int(self.args.eval_batch_size),
+            "collate_fn": self.data_collator,
+            "num_workers": num_workers,
+            "pin_memory": bool(getattr(self.args, "dataloader_pin_memory", False)),
+            "persistent_workers": False,
+        }
+        if num_workers > 0:
+            prefetch = getattr(self.args, "dataloader_prefetch_factor", None)
+            if prefetch is not None:
+                dl_kwargs["prefetch_factor"] = prefetch
+        dataloader = DataLoader(dataset, **dl_kwargs)
+        pred_syl_list: list[np.ndarray] = []
+        true_syl_list: list[np.ndarray] = []
+        pred_en_list: list[np.ndarray] = []
+        true_en_list: list[np.ndarray] = []
 
         try:
             for inputs in dataloader:
@@ -1849,21 +1873,104 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
                     audio_mask,
                     true_syllable_count=None,
                 )
+                true_syl = net_input["vi_syllable_count"].to(
+                    device=audio_embeds.device, dtype=torch.long
+                )
                 true_en = self._resolve_true_en_count(
                     inputs, raw_model, audio_embeds.device
                 )
-                pred_list.append(outputs["pred_en_len"].detach().cpu().numpy())
-                true_list.append(true_en.detach().cpu().numpy())
+                pred_syl_list.append(
+                    outputs["pred_syllable_count"].detach().cpu().numpy()
+                )
+                true_syl_list.append(true_syl.detach().cpu().numpy())
+                pred_en_list.append(outputs["pred_en_len"].detach().cpu().numpy())
+                true_en_list.append(true_en.detach().cpu().numpy())
         finally:
             if was_training:
                 raw_model.train()
 
-        if not pred_list:
-            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        if not pred_en_list:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty, empty, empty
         return (
-            np.concatenate(pred_list, axis=0).astype(np.int64),
-            np.concatenate(true_list, axis=0).astype(np.int64),
+            np.concatenate(pred_syl_list, axis=0).astype(np.int64),
+            np.concatenate(true_syl_list, axis=0).astype(np.int64),
+            np.concatenate(pred_en_list, axis=0).astype(np.int64),
+            np.concatenate(true_en_list, axis=0).astype(np.int64),
         )
+
+    @torch.no_grad()
+    def evaluate_length_split(
+        self,
+        dataset: Dataset,
+        infer_buffer_ratio: float | None = None,
+        infer_buffer_min: int | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate syllable MAE, English token MAE, and raw vs buffered coverage.
+
+        Args:
+            dataset: Evaluation dataset yielding audio and target counts.
+            infer_buffer_ratio: Optional override for multiplicative buffer ratio.
+            infer_buffer_min: Optional override for additive minimum buffer slots.
+
+        Returns:
+            Dictionary containing syllable metrics, English token MAE, raw
+            coverage (``ratio=0.0, min=1``, no safety buffer), default coverage
+            (``ratio=0.1, min=2``), and calibrated coverage + mean wasted slots.
+        """
+        raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+        ratio, buf_min, max_tgt = resolve_infer_buffer_params(
+            raw_model,
+            infer_buffer_ratio=infer_buffer_ratio,
+            infer_buffer_min=infer_buffer_min,
+        )
+        pred_syl, true_syl, pred_en, true_en = self._collect_full_length_predictions(
+            dataset
+        )
+        if pred_en.size == 0:
+            return {"num_samples": 0}
+
+        syl_err = np.abs(pred_syl - true_syl)
+        en_err = np.abs(pred_en - true_en)
+        required = true_en + 1
+
+        def _cov_and_waste(r: float, m: int) -> tuple[float, float]:
+            canvas = np.array(
+                [
+                    compute_canvas_length(
+                        int(p),
+                        infer_buffer_ratio=r,
+                        infer_buffer_min=m,
+                        max_target_len=max_tgt,
+                    )
+                    for p in pred_en
+                ],
+                dtype=np.int64,
+            )
+            return float(np.mean(canvas >= required)), float(np.mean(canvas - required))
+
+        raw_cov, raw_waste = _cov_and_waste(0.0, 1)
+        def_cov, def_waste = _cov_and_waste(0.1, 2)
+        cal_cov, cal_waste = _cov_and_waste(ratio, buf_min)
+
+        return {
+            "num_samples": int(pred_en.size),
+            "syl_mae": float(np.mean(syl_err)),
+            "syl_exact_acc": float(np.mean(syl_err == 0)),
+            "syl_acc_pm1": float(np.mean(syl_err <= 1)),
+            "syl_acc_pm2": float(np.mean(syl_err <= 2)),
+            "en_mae": float(np.mean(en_err)),
+            "raw_coverage": raw_cov,
+            "raw_mean_wasted_slots": raw_waste,
+            "default_ratio": 0.1,
+            "default_min": 2,
+            "default_coverage": def_cov,
+            "default_mean_wasted_slots": def_waste,
+            "infer_buffer_ratio": float(ratio),
+            "infer_buffer_min": int(buf_min),
+            "calibrated_coverage": cal_cov,
+            "calibrated_mean_wasted_slots": cal_waste,
+        }
 
     def calibrate_buffer(
         self,

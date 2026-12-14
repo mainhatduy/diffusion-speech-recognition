@@ -33,6 +33,9 @@ from model.syllable_length_predictor import (
     SyllableLengthPredictor,
     calibrate_inference_buffer,
     compute_canvas_length,
+    snapshot_generator_checksums,
+    verify_generator_unchanged,
+    verify_length_stage_wiring,
 )
 from trainer.dd_trainer import (
     DiscreteDiffusionTrainingArguments,
@@ -938,3 +941,189 @@ def test_calibrate_buffer_trainer_persists_checkpoint_config_and_auto_inference(
             precomputed_audio_mask=audio_mask,
         )
         assert hf_dec.output_tokens.shape == (1, 2 + 7)
+
+
+def test_frozen_generator_checkpoint_loads_into_length_stage_without_dropped_keys(
+    tmp_path,
+):
+    """Verify skip_legacy_length_head generator checkpoint loads into length stage cleanly."""
+    tok = _make_pruned_tokenizer()
+    mb_cfg = _make_tiny_modernbert_config(tok)
+
+    # 1. Build and save a pure generator checkpoint (skip_legacy_length_head=True, load_audio_encoder=False).
+    gen_hf = AutoModelForMaskedLM.from_config(mb_cfg)
+    gen_args = DiscreteDiffusionModelArguments(
+        num_diffusion_timesteps=6,
+        diffusion_type="absorbing",
+        audio_fusion_strategy="prefix",
+        pretrained_audio_encoder=False,
+        tokenizer_type="pruned",
+        use_modality_embedding=True,
+        use_train_buffer=True,
+        skip_legacy_length_head=True,
+        load_audio_encoder=False,
+        audio_hidden_size=16,
+        length_mode="legacy",
+    )
+    gen_args.dataset_type = "vi2en_mmbert"
+    gen_model = DiscreteDiffusionXLMRModel(gen_args, tok, gen_hf)
+    ckpt_dir = tmp_path / "base_gen_ckpt"
+    ckpt_dir.mkdir()
+    torch.save(gen_model.state_dict(), ckpt_dir / "pytorch_model.bin")
+
+    # 2. Build length-stage model with load_audio_encoder=False and SyllableLengthPredictor attached.
+    len_hf = AutoModelForMaskedLM.from_config(mb_cfg)
+    len_args = DiscreteDiffusionModelArguments(
+        num_diffusion_timesteps=6,
+        diffusion_type="absorbing",
+        audio_fusion_strategy="prefix",
+        pretrained_audio_encoder=False,
+        tokenizer_type="pruned",
+        use_modality_embedding=True,
+        use_train_buffer=True,
+        skip_legacy_length_head=True,
+        load_audio_encoder=False,
+        audio_hidden_size=16,
+        length_mode="syllable",
+        max_syllables=16,
+        max_target_len=16,
+        syllable_length_nhead=4,
+        syllable_length_dropout=0.0,
+    )
+    len_args.dataset_type = "vi2en_mmbert"
+    len_model = DiscreteDiffusionXLMRModel(len_args, tok, len_hf)
+    assert len_model.audio_encoder is None
+    assert len_model.length_trm is None
+    assert len_model.length_predictor is None
+    assert len_model.syllable_length_predictor is not None
+
+    state_dict = torch.load(
+        ckpt_dir / "pytorch_model.bin", map_location="cpu", weights_only=True
+    )
+    len_model.backbone_adapter.fix_tied_weights_in_state_dict(
+        state_dict, prefix="model."
+    )
+    incompatible = len_model.load_state_dict(state_dict, strict=False)
+    len_model.backbone_adapter.tie_weights()
+    len_model.configure_length_training(True)
+
+    wiring = verify_length_stage_wiring(len_model, incompatible_keys=incompatible)
+    assert wiring["audio_encoder_loaded"] is False
+    assert wiring["frozen_generator_params"] == sum(
+        p.numel() for p in gen_model.parameters()
+    )
+    assert wiring["trainable_params"] == sum(
+        p.numel() for p in len_model.syllable_length_predictor.parameters()
+    )
+
+    baseline = snapshot_generator_checksums(len_model)
+    # Run one predictor training step and verify generator weights remain byte-identical.
+    opt = torch.optim.AdamW(
+        [p for p in len_model.parameters() if p.requires_grad], lr=1e-3
+    )
+    audio_embeds, audio_mask = len_model.encode_audio_for_length(
+        precomputed_audio_embeds=torch.randn(2, 4, 16),
+        precomputed_audio_mask=torch.ones(2, 4, dtype=torch.int),
+    )
+    out = len_model.syllable_length_predictor(
+        audio_embeds, audio_mask, true_syllable_count=torch.tensor([3, 5])
+    )
+    loss, _ = len_model.syllable_length_predictor.compute_loss(
+        out, torch.tensor([3, 5]), torch.tensor([4, 6])
+    )
+    loss.backward()
+    opt.step()
+    opt.zero_grad()
+
+    verify_generator_unchanged(len_model, baseline)
+    for name, param in gen_model.named_parameters():
+        torch.testing.assert_close(len_model.state_dict()[name], param)
+
+
+def test_evaluate_length_split_ignores_persistent_eval_dataloader_cache(tmp_path):
+    """Verify evaluate_length_split/calibrate_buffer evaluate distinct datasets even with persistent_workers."""
+    tok = _make_pruned_tokenizer()
+    train_dir = tmp_path / "data" / "train"
+    dev_dir = tmp_path / "data" / "dev"
+    val_dir = tmp_path / "data" / "validation"
+    train_dir.mkdir(parents=True)
+    dev_dir.mkdir(parents=True)
+    val_dir.mkdir(parents=True)
+    emb = np.ones((4, 16), dtype=np.float16).tobytes()
+    en_ids = tok.encode("hello world good morning", add_special_tokens=False)
+
+    dev_rows = [
+        {
+            "id": f"dev_{i}.wav",
+            "embedding_bytes": emb,
+            "shape": [4, 16],
+            "audio_length": 4,
+            "en_input_ids": en_ids,
+            "en_token_count": len(en_ids),
+            "vi_text": "xin chào thế giới",
+            "vi_syllable_count": 4,
+        }
+        for i in range(3)
+    ]
+    val_rows = [
+        {
+            "id": f"val_{i}.wav",
+            "embedding_bytes": emb,
+            "shape": [4, 16],
+            "audio_length": 4,
+            "en_input_ids": en_ids[:2],
+            "en_token_count": 2,
+            "vi_text": "xin chào",
+            "vi_syllable_count": 2,
+        }
+        for i in range(5)
+    ]
+    pq.write_table(
+        pa.Table.from_pylist(dev_rows[:1]), train_dir / "shard_00000.parquet"
+    )
+    pq.write_table(pa.Table.from_pylist(dev_rows), dev_dir / "shard_00000.parquet")
+    pq.write_table(pa.Table.from_pylist(val_rows), val_dir / "shard_00000.parquet")
+
+    data_args = SimpleNamespace(
+        precomputed_data_dir=str(tmp_path),
+        max_length=64,
+        streaming_buffer_size=0,
+        val_streaming_size=10,
+        dev_streaming_size=2,
+        max_dataset_samples=None,
+        use_train_buffer=False,
+        train_buffer_ratio=0.25,
+        train_buffer_min=4,
+    )
+    capped_dev = StreamingVi2EnMmBertDataset.load_dev_data(data_args, tok)
+    data_args.dev_streaming_size = None
+    full_dev = StreamingVi2EnMmBertDataset.load_dev_data(data_args, tok)
+    _, full_val, _ = StreamingVi2EnMmBertDataset.load_data(
+        data_args, tok, train=False, valid=True, test=False
+    )
+
+    model = _build_tiny_xlmr_model(tok, length_mode="syllable", max_target_len=16)
+    model.configure_length_training(True)
+    collator = DiscreteDiffusionDataCollator(
+        bos_id=tok.bos_token_id, eos_id=tok.eos_token_id, pad_id=tok.pad_token_id
+    )
+    train_args = DiscreteDiffusionTrainingArguments(
+        output_dir=str(tmp_path / "out"),
+        per_device_eval_batch_size=2,
+        dataloader_num_workers=1,
+        dataloader_persistent_workers=True,
+        report_to="none",
+        use_cpu=True,
+        length_training_stage=True,
+    )
+    trainer = SyllableLengthTrainer(
+        model=model,
+        args=train_args,
+        eval_dataset=capped_dev,
+        data_collator=collator,
+        tokenizer=tok,
+    )
+    # Prime HF Trainer's persistent _eval_dataloaders cache with capped_dev (2 rows).
+    trainer.evaluate()
+    assert trainer.evaluate_length_split(full_dev)["num_samples"] == 3
+    assert trainer.evaluate_length_split(full_val)["num_samples"] == 5

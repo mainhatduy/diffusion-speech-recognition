@@ -2048,6 +2048,16 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
         self, dataset: Dataset
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Collect predicted and true syllable + English token counts over ``dataset``."""
+        pred_syl, true_syl, pred_en, true_en, _ = (
+            self._collect_full_length_predictions_with_frames(dataset)
+        )
+        return pred_syl, true_syl, pred_en, true_en
+
+    @torch.no_grad()
+    def _collect_full_length_predictions_with_frames(
+        self, dataset: Dataset
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Collect predicted/true syllable & English token counts plus 50 Hz audio frame counts."""
         raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
         was_training = raw_model.training
         raw_model.eval()
@@ -2073,6 +2083,7 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
         true_syl_list: list[np.ndarray] = []
         pred_en_list: list[np.ndarray] = []
         true_en_list: list[np.ndarray] = []
+        frame_count_list: list[np.ndarray] = []
 
         try:
             for inputs in dataloader:
@@ -2101,18 +2112,20 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
                 true_syl_list.append(true_syl.detach().cpu().numpy())
                 pred_en_list.append(outputs["pred_en_len"].detach().cpu().numpy())
                 true_en_list.append(true_en.detach().cpu().numpy())
+                frame_count_list.append(audio_mask.sum(dim=-1).detach().cpu().numpy())
         finally:
             if was_training:
                 raw_model.train()
 
         if not pred_en_list:
             empty = np.empty(0, dtype=np.int64)
-            return empty, empty, empty, empty
+            return empty, empty, empty, empty, empty
         return (
             np.concatenate(pred_syl_list, axis=0).astype(np.int64),
             np.concatenate(true_syl_list, axis=0).astype(np.int64),
             np.concatenate(pred_en_list, axis=0).astype(np.int64),
             np.concatenate(true_en_list, axis=0).astype(np.int64),
+            np.concatenate(frame_count_list, axis=0).astype(np.int64),
         )
 
     @torch.no_grad()
@@ -2140,8 +2153,8 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
             infer_buffer_ratio=infer_buffer_ratio,
             infer_buffer_min=infer_buffer_min,
         )
-        pred_syl, true_syl, pred_en, true_en = self._collect_full_length_predictions(
-            dataset
+        pred_syl, true_syl, pred_en, true_en, frame_counts = (
+            self._collect_full_length_predictions_with_frames(dataset)
         )
         if pred_en.size == 0:
             return {"num_samples": 0}
@@ -2150,7 +2163,11 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
         en_err = np.abs(pred_en - true_en)
         required = true_en + 1
 
-        def _cov_and_waste(r: float, m: int) -> tuple[float, float]:
+        def _cov_and_waste(
+            r: float, m: int, subset_mask: np.ndarray | None = None
+        ) -> tuple[float, float]:
+            sub_pred = pred_en if subset_mask is None else pred_en[subset_mask]
+            sub_req = required if subset_mask is None else required[subset_mask]
             canvas = np.array(
                 [
                     compute_canvas_length(
@@ -2159,15 +2176,41 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
                         infer_buffer_min=m,
                         max_target_len=max_tgt,
                     )
-                    for p in pred_en
+                    for p in sub_pred
                 ],
                 dtype=np.int64,
             )
-            return float(np.mean(canvas >= required)), float(np.mean(canvas - required))
+            return float(np.mean(canvas >= sub_req)), float(np.mean(canvas - sub_req))
 
         raw_cov, raw_waste = _cov_and_waste(0.0, 1)
         def_cov, def_waste = _cov_and_waste(0.1, 2)
         cal_cov, cal_waste = _cov_and_waste(ratio, buf_min)
+
+        duration_buckets: list[dict[str, Any]] = []
+        for label, lo_fr, hi_fr in (
+            ("<8s", 0, 400),
+            ("8-12s", 400, 600),
+            ("12-16s", 600, 800),
+            (">16s", 800, 10**9),
+        ):
+            b_mask = (frame_counts >= lo_fr) & (frame_counts < hi_fr)
+            b_count = int(np.sum(b_mask))
+            if b_count == 0:
+                continue
+            b_raw_cov, _ = _cov_and_waste(0.0, 1, b_mask)
+            b_cal_cov, b_cal_waste = _cov_and_waste(ratio, buf_min, b_mask)
+            duration_buckets.append(
+                {
+                    "bucket": label,
+                    "count": b_count,
+                    "mean_frames": float(np.mean(frame_counts[b_mask])),
+                    "syl_mae": float(np.mean(syl_err[b_mask])),
+                    "en_mae": float(np.mean(en_err[b_mask])),
+                    "raw_coverage": b_raw_cov,
+                    "calibrated_coverage": b_cal_cov,
+                    "calibrated_mean_wasted_slots": b_cal_waste,
+                }
+            )
 
         return {
             "num_samples": int(pred_en.size),
@@ -2186,6 +2229,7 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
             "infer_buffer_min": int(buf_min),
             "calibrated_coverage": cal_cov,
             "calibrated_mean_wasted_slots": cal_waste,
+            "duration_buckets": duration_buckets,
         }
 
     def calibrate_buffer(
@@ -2350,6 +2394,15 @@ def _save_xlmr_checkpoint_config(
                 cfg_dict["backbone_config"]["local_attention"] = int(local_attn)
         cfg_dict["audio_downsample_factor"] = downsample_factor
         cfg_dict["audio_projector_type"] = projector_type
+        cfg_dict["length_mode"] = getattr(model_args, "length_mode", "legacy")
+        cfg_dict["max_syllables"] = int(getattr(model_args, "max_syllables", 128))
+        cfg_dict["max_target_len"] = int(max_tgt)
+        cfg_dict["syllable_length_nhead"] = int(
+            getattr(model_args, "syllable_length_nhead", 4)
+        )
+        cfg_dict["syllable_length_dropout"] = float(
+            getattr(model_args, "syllable_length_dropout", 0.1)
+        )
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(cfg_dict, f, indent=2)
         return

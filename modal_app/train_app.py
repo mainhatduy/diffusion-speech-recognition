@@ -46,6 +46,7 @@ DEFAULT_HUB_MODEL_ID = "aiai-laboratory/diffusion-vi2en-mmbert"
 VOLUME_MOUNT_PATH = "/vol"
 SMOKE_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/smoke"
 FULL_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/full"
+MULTIDOMAIN_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/multidomain_envit5"
 FLEURS_CACHE_DIR = f"{VOLUME_MOUNT_PATH}/data/fleurs_vi2en"
 FLEURS_EVAL_DIR = f"{VOLUME_MOUNT_PATH}/eval/fleurs_decoding"
 PHASE1_EVAL_DIR = f"{VOLUME_MOUNT_PATH}/eval/v2_phase1"
@@ -1790,6 +1791,7 @@ def train(
     max_steps: int | None = None,
     stop_after_steps: int | None = None,
     resume_from_checkpoint: str | None = None,
+    finetune_from_model: str | None = None,
     per_device_train_batch_size: int | None = None,
     per_device_eval_batch_size: int | None = None,
     gradient_accumulation_steps: int | None = None,
@@ -1798,6 +1800,7 @@ def train(
     audio_pad_multiple: int | None = None,
     text_pad_multiple: int | None = None,
     eval_steps: int | None = None,
+    save_steps: int | None = None,
     val_samples: int | None = None,
     run_name: str | None = None,
     use_torch_compile: bool = True,
@@ -1815,6 +1818,7 @@ def train(
         stop_after_steps: Optional early-stop step count (keeps full LR schedule
             for testing checkpoint save and resume).
         resume_from_checkpoint: Explicit checkpoint path to resume from.
+        finetune_from_model: Optional checkpoint path for warm-start weight loading.
         per_device_train_batch_size: Optional train batch size override.
         per_device_eval_batch_size: Optional eval batch size override.
         gradient_accumulation_steps: Optional gradient accumulation override.
@@ -1823,6 +1827,7 @@ def train(
         audio_pad_multiple: Optional collator audio frame padding multiple override.
         text_pad_multiple: Optional collator text sequence padding multiple override.
         eval_steps: Optional override for evaluation interval in steps.
+        save_steps: Optional override for checkpoint save interval in steps.
         val_samples: Optional override for ``val_streaming_size``.
         run_name: Optional override for run base name (checkpoint/log directory).
         use_torch_compile: Whether to apply ``torch.compile`` to the ModernBERT
@@ -1859,7 +1864,7 @@ def train(
         DiscreteDiffusionTrainer,
         DiscreteDiffusionTrainingArguments,
     )
-    from utils import argument_filter, load_model_tokenizer
+    from utils import argument_filter, load_ckpt, load_model_tokenizer
 
     _configure_cuda_math(enable_tf32=True)
 
@@ -1920,6 +1925,8 @@ def train(
         data_args.audio_pad_multiple = int(audio_pad_multiple)
     if text_pad_multiple is not None:
         data_args.text_pad_multiple = int(text_pad_multiple)
+    if finetune_from_model is not None:
+        train_args.finetune_from_model = finetune_from_model
 
     repo_id = getattr(data_args, "streaming_repo_id", None) or DEFAULT_DATASET_REPO_ID
     if smoke:
@@ -1952,6 +1959,8 @@ def train(
             train_args.max_steps = int(max_steps)
         if eval_steps is not None:
             train_args.eval_steps = int(eval_steps)
+        if save_steps is not None:
+            train_args.save_steps = int(save_steps)
         if val_samples is not None:
             data_args.val_streaming_size = int(val_samples)
         configured_dir = getattr(data_args, "precomputed_data_dir", "")
@@ -1978,6 +1987,24 @@ def train(
     model_args.audio_encoder_name = data_args.audio_encoder_name
     model_args.train_length = bool(getattr(train_args, "train_length", False))
     model, tokenizer = load_model_tokenizer(model_args, do_train=True)
+
+    resume_ckpt = None
+    if resume_from_checkpoint:
+        resume_ckpt = resume_from_checkpoint
+        print(
+            f"[{run_id}] Resuming from explicit checkpoint: {resume_ckpt}", flush=True
+        )
+    elif resume and ckpt_root.exists():
+        resume_ckpt = get_last_checkpoint(str(ckpt_root))
+        if resume_ckpt:
+            print(f"[{run_id}] Resuming from checkpoint: {resume_ckpt}", flush=True)
+
+    if resume_ckpt is None and getattr(train_args, "finetune_from_model", None):
+        print(
+            f"[{run_id}] Warm-starting weights from {train_args.finetune_from_model}...",
+            flush=True,
+        )
+        model = load_ckpt(model, train_args.finetune_from_model, do_train=True)
 
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -2097,17 +2124,6 @@ def train(
         },
     )
 
-    resume_ckpt = None
-    if resume_from_checkpoint:
-        resume_ckpt = resume_from_checkpoint
-        print(
-            f"[{run_id}] Resuming from explicit checkpoint: {resume_ckpt}", flush=True
-        )
-    elif resume and ckpt_root.exists():
-        resume_ckpt = get_last_checkpoint(str(ckpt_root))
-        if resume_ckpt:
-            print(f"[{run_id}] Resuming from checkpoint: {resume_ckpt}", flush=True)
-
     # Assert precomputed path does not invoke Moonshine encoder during training/eval.
     moonshine_hook = None
     if hasattr(model, "audio_encoder") and model.audio_encoder is not None:
@@ -2195,6 +2211,8 @@ def train(
         "smoke": smoke,
         "report_to": report_to,
         "resumed_from": resume_ckpt,
+        "finetune_from_model": getattr(train_args, "finetune_from_model", None),
+        "nan_skip_count": int(getattr(trainer, "_total_nonfinite_skipped_steps", 0)),
         "total_params": total_params,
         "trainable_params": trainable_params,
         "audio_encoder_loaded": audio_encoder_loaded,
@@ -3155,6 +3173,673 @@ def eval_ref_baseline(
     return summary_payload
 
 
+def _decode_waveform_16k(raw_audio: Any) -> Any:
+    """Decode HF audio payload into a finite 16 kHz mono float32 waveform."""
+    import io
+
+    import miniaudio
+    import numpy as np
+    import soundfile as sf
+
+    if isinstance(raw_audio, dict) and raw_audio.get("array") is not None:
+        arr = np.asarray(raw_audio["array"], dtype=np.float32)
+        sr = int(raw_audio.get("sampling_rate") or 16000)
+        if arr.ndim == 2:
+            arr = arr.mean(axis=1)
+    elif isinstance(raw_audio, dict):
+        raw_bytes = raw_audio.get("bytes")
+        if (
+            raw_bytes is None
+            and raw_audio.get("path")
+            and os.path.isfile(raw_audio["path"])
+        ):
+            with open(raw_audio["path"], "rb") as f:
+                raw_bytes = f.read()
+        if not raw_bytes:
+            return None
+        try:
+            arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
+            if arr.ndim == 2:
+                arr = arr.mean(axis=1)
+        except Exception:  # noqa: BLE001
+            decoded = miniaudio.decode(
+                raw_bytes,
+                output_format=miniaudio.SampleFormat.FLOAT32,
+                nchannels=1,
+                sample_rate=16000,
+            )
+            arr = np.asarray(decoded.samples, dtype=np.float32)
+            sr = 16000
+    else:
+        return None
+
+    if arr.size == 0 or not np.isfinite(arr).all():
+        return None
+    if sr != 16000:
+        new_len = max(1, round(len(arr) * (16000.0 / float(sr))))
+        indices = np.linspace(0, len(arr) - 1, new_len)
+        arr = np.interp(indices, np.arange(len(arr)), arr).astype(np.float32)
+    return arr.astype(np.float32, copy=False)
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    timeout=2400,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def build_multidomain_data(
+    output_dir: str = MULTIDOMAIN_DATA_DIR,
+    fleurs_cache_dir: str = FLEURS_CACHE_DIR,
+    target_rows: int = 60000,
+    dev_rows_target: int = 1000,
+    max_wall_minutes: float = 23.5,
+    shard_size: int = 2048,
+    moonshine_batch_size: int = 32,
+    envit5_batch_size: int = 128,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Probe Vietnamese ASR corpora and build a multi-domain EnviT5 SeqKD dataset on L40S.
+
+    Args:
+        output_dir: Destination directory on Modal Volume.
+        fleurs_cache_dir: Directory containing FLEURS validation/test Parquet caches.
+        target_rows: Maximum total accepted rows (dev + train).
+        dev_rows_target: Stratified dev split size reserved from accepted rows.
+        max_wall_minutes: Wall-clock guard before finalizing shards (keeps cost <= $0.95).
+        shard_size: Maximum rows per train Parquet shard.
+        moonshine_batch_size: Batch size for Moonshine 50 Hz embedding extraction.
+        envit5_batch_size: Batch size for EnviT5 greedy bf16 translation.
+        seed: Random seed for reproducible ordering.
+
+    Returns:
+        Summary dictionary matching ``stats.json`` saved on the Volume.
+    """
+    _ensure_remote_sys_path()
+    volume.reload()
+    t_start = time.monotonic()
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch
+    from datasets import (
+        Audio,
+        get_dataset_split_names,
+        load_dataset,
+        load_dataset_builder,
+    )
+    from huggingface_hub import hf_hub_download
+    from transformers import (
+        AutoModelForSeq2SeqLM,
+        AutoTokenizer,
+        MoonshineStreamingModel,
+        PreTrainedTokenizerFast,
+        Wav2Vec2FeatureExtractor,
+    )
+
+    from model.pruned_tokenizer import PrunedTokenizer
+
+    eval_mod = _load_script_module("scripts/model-manager/eval_vi2en.py", "eval_vi2en")
+    eval_mod.set_seed(seed)
+    _configure_cuda_math(enable_tf32=True)
+
+    hf_token = os.getenv("HF_TOKEN")
+    out_root = Path(output_dir)
+    train_dir = out_root / "train"
+    dev_dir = out_root / "dev"
+    if out_root.exists():
+        shutil.rmtree(out_root)
+    train_dir.mkdir(parents=True, exist_ok=True)
+    dev_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Build zero-leakage blocklist from FLEURS validation + test.
+    fleurs_blocklist: set[str] = set()
+    fleurs_counts: dict[str, int] = {}
+    for split_name in ("validation", "test"):
+        f_rows, _ = eval_mod.load_fleurs_vi2en_split(
+            split_name, cache_dir=fleurs_cache_dir
+        )
+        fleurs_counts[split_name] = len(f_rows)
+        for r in f_rows:
+            norm_vi = eval_mod.normalize_text(str(r.get("vietnamese") or ""))
+            if norm_vi:
+                fleurs_blocklist.add(norm_vi)
+    print(
+        f"[build_multidomain_data] FLEURS blocklist ready: {len(fleurs_blocklist)} "
+        f"unique normalized VI transcripts ({fleurs_counts}).",
+        flush=True,
+    )
+
+    # 2. Probe HF candidate Vietnamese ASR corpora (never google/fleurs).
+    candidate_repos = [
+        "linhtran92/viet_bud500",
+        "AILAB-VNUHCM/vivos",
+        "doof-ferb/fpt_fosd",
+        "doof-ferb/LSVSC",
+        "thanhnew2001/VietSuperSpeech",
+    ]
+    probe_results: list[dict[str, Any]] = []
+    active_sources: list[dict[str, Any]] = []
+    text_col_candidates = (
+        "transcription",
+        "text",
+        "sentence",
+        "transcript",
+        "normalized_text",
+        "raw_transcription",
+    )
+
+    for repo_id in candidate_repos:
+        info: dict[str, Any] = {
+            "repo_id": repo_id,
+            "available": False,
+            "splits": [],
+            "chosen_split": None,
+            "num_rows_in_info": None,
+            "audio_col": None,
+            "text_col": None,
+            "error": None,
+        }
+        try:
+            splits = get_dataset_split_names(repo_id, token=hf_token)
+            info["splits"] = list(splits)
+            chosen_split = (
+                "train"
+                if "train" in splits
+                else next(
+                    (
+                        s
+                        for s in splits
+                        if s.lower() not in ("test", "validation", "val", "dev")
+                    ),
+                    None,
+                )
+            )
+            if chosen_split is None:
+                raise RuntimeError(f"No suitable train split in {splits}")
+            info["chosen_split"] = chosen_split
+
+            try:
+                builder = load_dataset_builder(repo_id, token=hf_token)
+                split_info = builder.info.splits.get(chosen_split)
+                if split_info is not None:
+                    info["num_rows_in_info"] = int(split_info.num_examples)
+            except Exception as exc:  # noqa: BLE001
+                info["builder_warning"] = str(exc)
+
+            ds = load_dataset(
+                repo_id, split=chosen_split, streaming=True, token=hf_token
+            )
+            features = getattr(ds, "features", None) or {}
+            audio_col = (
+                "audio"
+                if "audio" in features
+                else next(
+                    (k for k, v in features.items() if isinstance(v, Audio)), "audio"
+                )
+            )
+            if audio_col in features:
+                ds = ds.cast_column(audio_col, Audio(decode=False))
+            ds = ds.shuffle(seed=seed, buffer_size=1000)
+
+            ds_iter = iter(ds)
+            first_row = next(ds_iter)
+            text_col = next(
+                (
+                    c
+                    for c in text_col_candidates
+                    if c in first_row and isinstance(first_row[c], str)
+                ),
+                None,
+            )
+            if audio_col not in first_row or text_col is None:
+                raise RuntimeError(
+                    f"Missing audio/text col in keys={list(first_row.keys())}"
+                )
+            wav_test = _decode_waveform_16k(first_row[audio_col])
+            if wav_test is None:
+                raise RuntimeError("First sample audio decode returned None")
+
+            info["available"] = True
+            info["audio_col"] = audio_col
+            info["text_col"] = text_col
+            info["sample_keys"] = list(first_row.keys())
+
+            def _chain_first(first_item, rest_iter):
+                yield first_item
+                yield from rest_iter
+
+            active_sources.append(
+                {
+                    "repo_id": repo_id,
+                    "split": chosen_split,
+                    "audio_col": audio_col,
+                    "text_col": text_col,
+                    "iter": _chain_first(first_row, ds_iter),
+                    "exhausted": False,
+                    "raw_seen": 0,
+                    "accepted": 0,
+                    "dropped": {},
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            info["error"] = f"{type(exc).__name__}: {exc}"
+        probe_results.append(info)
+        print(
+            f"[build_multidomain_data] Probe {repo_id}: {json.dumps(info)}", flush=True
+        )
+
+    if not active_sources:
+        raise RuntimeError(f"No Vietnamese ASR sources available: {probe_results}")
+
+    # 3. Load Moonshine encoder, EnviT5 translator, and mmBERT PrunedTokenizer.
+    device = "cuda"
+    dtype = torch.bfloat16
+    audio_model_id = "UsefulSensors/moonshine-streaming-medium"
+    envit5_id = "VietAI/envit5-translation"
+    tok_id = "aiai-laboratory/mmBERT-small-vien"
+
+    feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(audio_model_id)
+    moonshine_encoder = (
+        MoonshineStreamingModel.from_pretrained(audio_model_id, torch_dtype=dtype)
+        .encoder.to(device)
+        .eval()
+    )
+    try:
+        mt_tokenizer = AutoTokenizer.from_pretrained(envit5_id)
+    except TypeError:
+        mt_tokenizer = PreTrainedTokenizerFast(
+            tokenizer_file=hf_hub_download(envit5_id, "tokenizer.json"),
+            eos_token="</s>",
+            unk_token="<unk>",
+            pad_token="<pad>",
+        )
+    mt_model = (
+        AutoModelForSeq2SeqLM.from_pretrained(envit5_id, torch_dtype=dtype)
+        .to(device)
+        .eval()
+    )
+    pruned_tok = PrunedTokenizer.from_pretrained(tok_id)
+    pruned_tok.padding_side = "right"
+
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("embedding_bytes", pa.binary()),
+            ("shape", pa.list_(pa.int64())),
+            ("audio_length", pa.int64()),
+            ("en_input_ids", pa.list_(pa.int64())),
+            ("en_token_count", pa.int64()),
+            ("vi_text", pa.string()),
+            ("vi_syllable_count", pa.int64()),
+            ("en_text", pa.string()),
+            ("source", pa.string()),
+        ]
+    )
+
+    dev_rows: list[dict[str, Any]] = []
+    train_buffer: list[dict[str, Any]] = []
+    shard_idx = 0
+    total_train_written = 0
+    total_accepted = 0
+    all_durations: list[float] = []
+    all_vi_syls: list[int] = []
+    all_en_toks: list[int] = []
+    blocklist_hits = 0
+    en_filter_drops: dict[str, int] = {}
+
+    def _flush_train_shard() -> None:
+        nonlocal shard_idx, total_train_written
+        if not train_buffer:
+            return
+        shard_path = train_dir / f"shard_{shard_idx:05d}.parquet"
+        table = pa.Table.from_pylist(train_buffer, schema=schema)
+        pq.write_table(table, shard_path)
+        total_train_written += len(train_buffer)
+        print(
+            f"[build_multidomain_data] Wrote {shard_path.name} ({len(train_buffer)} rows; "
+            f"total_train={total_train_written}, total_dev={len(dev_rows)}, "
+            f"elapsed={time.monotonic() - t_start:.1f}s)",
+            flush=True,
+        )
+        train_buffer.clear()
+        shard_idx += 1
+
+    def _pull_source_batch(
+        src_state: dict[str, Any], want: int
+    ) -> list[dict[str, Any]]:
+        nonlocal blocklist_hits
+        collected: list[dict[str, Any]] = []
+        max_raw_attempts = want * 8
+        attempts = 0
+        while len(collected) < want and attempts < max_raw_attempts:
+            if (time.monotonic() - t_start) >= max_wall_minutes * 60.0:
+                break
+            try:
+                raw_row = next(src_state["iter"])
+            except StopIteration:
+                src_state["exhausted"] = True
+                break
+            except Exception as exc:  # noqa: BLE001
+                src_state["dropped"]["iter_error"] = (
+                    src_state["dropped"].get("iter_error", 0) + 1
+                )
+                if src_state["dropped"]["iter_error"] > 200:
+                    print(
+                        f"[build_multidomain_data] Stopping {src_state['repo_id']} after iter errors: {exc}",
+                        flush=True,
+                    )
+                    src_state["exhausted"] = True
+                    break
+                attempts += 1
+                continue
+
+            attempts += 1
+            src_state["raw_seen"] += 1
+            vi_text = str(raw_row.get(src_state["text_col"]) or "").strip()
+            if not vi_text:
+                src_state["dropped"]["empty_vi"] = (
+                    src_state["dropped"].get("empty_vi", 0) + 1
+                )
+                continue
+            norm_vi = eval_mod.normalize_text(vi_text)
+            if len(norm_vi) < 3:
+                src_state["dropped"]["short_vi"] = (
+                    src_state["dropped"].get("short_vi", 0) + 1
+                )
+                continue
+            if norm_vi in fleurs_blocklist:
+                src_state["dropped"]["fleurs_blocklist"] = (
+                    src_state["dropped"].get("fleurs_blocklist", 0) + 1
+                )
+                blocklist_hits += 1
+                continue
+            vi_syl = eval_mod.count_vi_syllables(vi_text)
+            if vi_syl < 3 or vi_syl > 120:
+                src_state["dropped"]["syllable_range"] = (
+                    src_state["dropped"].get("syllable_range", 0) + 1
+                )
+                continue
+
+            wav = _decode_waveform_16k(raw_row.get(src_state["audio_col"]))
+            if wav is None:
+                src_state["dropped"]["audio_decode"] = (
+                    src_state["dropped"].get("audio_decode", 0) + 1
+                )
+                continue
+            dur = float(len(wav) / 16000.0)
+            if dur < 1.5 or dur > 16.0:
+                src_state["dropped"]["duration_range"] = (
+                    src_state["dropped"].get("duration_range", 0) + 1
+                )
+                continue
+
+            collected.append(
+                {
+                    "source": src_state["repo_id"],
+                    "src_state": src_state,
+                    "wav": wav,
+                    "duration": dur,
+                    "vi_text": vi_text,
+                    "vi_syl": vi_syl,
+                }
+            )
+        return collected
+
+    def _process_gpu_batch(batch: list[dict[str, Any]]) -> None:
+        nonlocal total_accepted
+        if not batch:
+            return
+        # Sort by waveform length to minimize Moonshine padding overhead.
+        batch.sort(key=lambda item: len(item["wav"]))
+
+        # A. Moonshine 50 Hz embeddings (bf16 -> float16 bytes).
+        embeddings_bytes_list: list[bytes] = []
+        audio_lengths: list[int] = []
+        for s_idx in range(0, len(batch), moonshine_batch_size):
+            sub = batch[s_idx : s_idx + moonshine_batch_size]
+            max_wav_len = max(len(x["wav"]) for x in sub)
+            padded_len = ((max_wav_len + 79) // 80) * 80
+            audio_values = torch.zeros(
+                len(sub), padded_len, device=device, dtype=torch.float32
+            )
+            audio_mask = torch.zeros(
+                len(sub), padded_len, device=device, dtype=torch.long
+            )
+            for row_i, item in enumerate(sub):
+                fe_out = feature_extractor(
+                    item["wav"], sampling_rate=16000, return_tensors="pt"
+                )
+                raw_val = fe_out.input_values.to(device=device)[0]
+                audio_values[row_i, : raw_val.size(0)] = raw_val
+                audio_mask[row_i, : raw_val.size(0)] = 1
+
+            with torch.no_grad():
+                enc_out = moonshine_encoder(
+                    audio_values.to(dtype=dtype), attention_mask=audio_mask
+                ).last_hidden_state
+
+            for row_i, item in enumerate(sub):
+                n_frames = eval_mod.compute_moonshine_num_frames(len(item["wav"]))
+                n_frames = min(n_frames, int(enc_out.size(1)))
+                emb_np = (
+                    enc_out[row_i, :n_frames]
+                    .detach()
+                    .to(dtype=torch.float16)
+                    .cpu()
+                    .numpy()
+                )
+                embeddings_bytes_list.append(emb_np.tobytes())
+                audio_lengths.append(int(emb_np.shape[0]))
+
+        # B. EnviT5 batched greedy translation.
+        en_texts: list[str] = []
+        for s_idx in range(0, len(batch), envit5_batch_size):
+            sub = batch[s_idx : s_idx + envit5_batch_size]
+            prompts = [
+                f"vi: {item['vi_text'].lower() if item['vi_text'].isupper() else item['vi_text']}"
+                for item in sub
+            ]
+            enc = mt_tokenizer(
+                prompts,
+                padding=True,
+                truncation=True,
+                max_length=256,
+                return_tensors="pt",
+            ).to(device)
+            with torch.no_grad():
+                gen_ids = mt_model.generate(
+                    **enc, num_beams=1, do_sample=False, max_new_tokens=96
+                )
+            decoded = mt_tokenizer.batch_decode(gen_ids, skip_special_tokens=True)
+            en_texts.extend(strip_envit5_prefix(t) for t in decoded)
+
+        # C. Quality filter, PrunedTokenizer encoding, and stratified dev/train split.
+        for item, emb_bytes, n_frames, en_txt in zip(
+            batch, embeddings_bytes_list, audio_lengths, en_texts, strict=True
+        ):
+            if n_frames <= 0 or not en_txt:
+                en_filter_drops["empty_en"] = en_filter_drops.get("empty_en", 0) + 1
+                continue
+            if eval_mod.has_non_latin_char(en_txt):
+                en_filter_drops["non_latin"] = en_filter_drops.get("non_latin", 0) + 1
+                continue
+            if eval_mod.has_repeated_ngram(en_txt, n=4):
+                en_filter_drops["repeat_4gram"] = (
+                    en_filter_drops.get("repeat_4gram", 0) + 1
+                )
+                continue
+
+            en_ids = [
+                int(x) for x in pruned_tok.encode(en_txt, add_special_tokens=False)
+            ]
+            n_toks = len(en_ids)
+            vi_syl = int(item["vi_syl"])
+            if (
+                n_toks == 0
+                or n_toks > 189
+                or n_toks < max(1, int(0.15 * vi_syl))
+                or n_toks > max(180, int(4.0 * vi_syl))
+            ):
+                en_filter_drops["len_ratio_or_empty"] = (
+                    en_filter_drops.get("len_ratio_or_empty", 0) + 1
+                )
+                continue
+
+            src_state = item["src_state"]
+            src_idx = src_state["accepted"]
+            src_state["accepted"] += 1
+            total_accepted += 1
+            all_durations.append(float(item["duration"]))
+            all_vi_syls.append(vi_syl)
+            all_en_toks.append(n_toks)
+
+            row_dict = {
+                "id": f"{item['source']}#{src_idx}",
+                "embedding_bytes": emb_bytes,
+                "shape": [int(n_frames), 768],
+                "audio_length": int(n_frames),
+                "en_input_ids": en_ids,
+                "en_token_count": int(n_toks),
+                "vi_text": item["vi_text"],
+                "vi_syllable_count": vi_syl,
+                "en_text": en_txt,
+                "source": item["source"],
+            }
+            if len(dev_rows) < dev_rows_target and (total_accepted % 55 == 0):
+                dev_rows.append(row_dict)
+            else:
+                train_buffer.append(row_dict)
+                if len(train_buffer) >= shard_size:
+                    _flush_train_shard()
+
+    # 4. Round-robin pull & process until target_rows or time budget reached.
+    per_source_pull = 128
+    while total_accepted < target_rows:
+        if (time.monotonic() - t_start) >= max_wall_minutes * 60.0:
+            print(
+                f"[build_multidomain_data] Reached wall-clock guard ({max_wall_minutes} min); "
+                f"finalizing {total_accepted} accepted rows.",
+                flush=True,
+            )
+            break
+        live = [s for s in active_sources if not s["exhausted"]]
+        if not live:
+            break
+        gpu_batch: list[dict[str, Any]] = []
+        for src_state in live:
+            if total_accepted + len(gpu_batch) >= target_rows:
+                break
+            want = min(per_source_pull, target_rows - total_accepted - len(gpu_batch))
+            if want <= 0:
+                break
+            gpu_batch.extend(_pull_source_batch(src_state, want))
+        if not gpu_batch:
+            if all(s["exhausted"] for s in active_sources):
+                break
+            continue
+        _process_gpu_batch(gpu_batch)
+
+    # Top up dev_rows cleanly if modulo sampling ended slightly under dev_rows_target.
+    while len(dev_rows) < dev_rows_target and train_buffer:
+        dev_rows.append(train_buffer.pop())
+    _flush_train_shard()
+
+    if dev_rows:
+        dev_table = pa.Table.from_pylist(dev_rows, schema=schema)
+        pq.write_table(dev_table, dev_dir / "shard_00000.parquet")
+
+    # 5. Double-check zero FLEURS overlap across all written shards.
+    overlap_count = 0
+    for pq_file in list(train_dir.glob("*.parquet")) + list(dev_dir.glob("*.parquet")):
+        vi_col = pq.read_table(pq_file, columns=["vi_text"])["vi_text"].to_pylist()
+        for txt in vi_col:
+            if eval_mod.normalize_text(str(txt)) in fleurs_blocklist:
+                overlap_count += 1
+    if overlap_count != 0:
+        raise RuntimeError(
+            f"FLEURS leakage verification failed: overlap_count={overlap_count}"
+        )
+
+    gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
+    elapsed_sec = time.monotonic() - t_start
+    est_cost_usd = (elapsed_sec / 3600.0) * hourly_usd
+
+    dur_arr = (
+        np.asarray(all_durations, dtype=np.float64) if all_durations else np.zeros(1)
+    )
+    vi_arr = np.asarray(all_vi_syls, dtype=np.float64) if all_vi_syls else np.zeros(1)
+    en_arr = np.asarray(all_en_toks, dtype=np.float64) if all_en_toks else np.zeros(1)
+
+    metadata_payload = {
+        "save_dtype": "float16",
+        "audio_encoder": audio_model_id,
+        "translator": envit5_id,
+        "tokenizer": tok_id,
+        "total_rows": total_accepted,
+        "train_rows": total_train_written,
+        "dev_rows": len(dev_rows),
+        "num_train_shards": shard_idx,
+    }
+    _write_json_atomic(out_root / "metadata.json", metadata_payload)
+
+    stats_payload = {
+        "output_dir": output_dir,
+        "gpu": gpu_name,
+        "hourly_usd": hourly_usd,
+        "elapsed_seconds": round(elapsed_sec, 2),
+        "estimated_cost_usd": round(est_cost_usd, 4),
+        "fleurs_blocklist_size": len(fleurs_blocklist),
+        "fleurs_blocklist_hits_dropped": blocklist_hits,
+        "fleurs_verified_overlap": overlap_count,
+        "probe_results": probe_results,
+        "sources": [
+            {
+                "repo_id": s["repo_id"],
+                "split": s["split"],
+                "raw_seen": s["raw_seen"],
+                "accepted": s["accepted"],
+                "exhausted": s["exhausted"],
+                "dropped": s["dropped"],
+            }
+            for s in active_sources
+        ],
+        "en_filter_drops": en_filter_drops,
+        "total_accepted": total_accepted,
+        "train_rows": total_train_written,
+        "dev_rows": len(dev_rows),
+        "num_train_shards": shard_idx,
+        "duration_sec": {
+            "min": round(float(np.min(dur_arr)), 3),
+            "mean": round(float(np.mean(dur_arr)), 3),
+            "p50": round(float(np.percentile(dur_arr, 50)), 3),
+            "p95": round(float(np.percentile(dur_arr, 95)), 3),
+            "max": round(float(np.max(dur_arr)), 3),
+        },
+        "vi_syllable_count": {
+            "mean": round(float(np.mean(vi_arr)), 2),
+            "p50": round(float(np.percentile(vi_arr, 50)), 2),
+            "p95": round(float(np.percentile(vi_arr, 95)), 2),
+            "max": int(np.max(vi_arr)),
+        },
+        "en_token_count": {
+            "mean": round(float(np.mean(en_arr)), 2),
+            "p50": round(float(np.percentile(en_arr, 50)), 2),
+            "p95": round(float(np.percentile(en_arr, 95)), 2),
+            "max": int(np.max(en_arr)),
+        },
+    }
+    _write_json_atomic(out_root / "stats.json", stats_payload)
+    volume.commit()
+    print(
+        f"[build_multidomain_data] Done:\n{json.dumps(stats_payload, indent=2)}",
+        flush=True,
+    )
+    return stats_payload
+
+
 def _load_raw_state_dict(ckpt_dir: str | Path) -> dict[str, Any]:
     """Load raw ``pytorch_model.bin`` or ``model.safetensors`` from a local checkpoint."""
     import torch
@@ -3954,6 +4639,7 @@ def main(
             max_steps=max_steps,
             stop_after_steps=stop_after_steps,
             resume_from_checkpoint=resume_from_checkpoint,
+            finetune_from_model=finetune_from_model,
             per_device_train_batch_size=per_device_train_batch_size,
             per_device_eval_batch_size=per_device_eval_batch_size,
             gradient_accumulation_steps=gradient_accumulation_steps,
@@ -3962,6 +4648,7 @@ def main(
             audio_pad_multiple=audio_pad_multiple,
             text_pad_multiple=text_pad_multiple,
             eval_steps=eval_steps,
+            save_steps=save_steps,
             val_samples=val_samples,
             run_name=run_name,
             use_torch_compile=use_torch_compile,
@@ -4029,6 +4716,11 @@ def main(
     elif action == "stage-fleurs":
         res = stage_fleurs_vi2en.remote(cache_dir=fleurs_cache_dir)
         print(json.dumps(res, indent=2), flush=True)
+    elif action == "build-multidomain-data":
+        res = build_multidomain_data.with_options(gpu=modal_gpu).remote(
+            fleurs_cache_dir=fleurs_cache_dir,
+        )
+        print(json.dumps(res, indent=2), flush=True)
     elif action == "fleurs-sweep":
         if not repo_id:
             raise ValueError("--repo-id is required when --action fleurs-sweep")
@@ -4087,5 +4779,5 @@ def main(
         print(json.dumps(res, indent=2), flush=True)
     else:
         raise ValueError(
-            f"Unsupported action='{action}'. Expected benchmark, train, train-length, calibrate-length, stage-fleurs, fleurs-sweep, eval-ref-baseline, or eval."
+            f"Unsupported action='{action}'. Expected benchmark, train, train-length, calibrate-length, stage-fleurs, build-multidomain-data, fleurs-sweep, eval-ref-baseline, or eval."
         )

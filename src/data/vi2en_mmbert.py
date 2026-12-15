@@ -42,6 +42,14 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         group_by_length: bool = False,
         length_group_batch_size: int = 64,
         length_group_pool_batches: int = 16,
+        extra_hf_dataset=None,
+        extra_save_dtype=np.float16,
+        extra_data_mix_ratio: float | None = None,
+        stitch_prob_2: float | None = None,
+        stitch_prob_3: float | None = None,
+        stitch_max_audio_frames: int | None = None,
+        stitch_pause_min_frames: int | None = None,
+        stitch_pause_max_frames: int | None = None,
     ) -> None:
         """Initialize the vi-to-en mmBERT dataset.
 
@@ -62,6 +70,14 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
                 ``(audio_len + target_len)`` before yielding batches.
             length_group_batch_size: Per-device batch size for bucket slicing.
             length_group_pool_batches: Number of batches to sort per pool.
+            extra_hf_dataset: Optional secondary streaming dataset for multi-domain mixing.
+            extra_save_dtype: Numpy dtype for ``extra_hf_dataset`` embedding bytes.
+            extra_data_mix_ratio: Probability of drawing a raw item from ``extra_hf_dataset``.
+            stitch_prob_2: Probability of stitching 2 consecutive utterances during training.
+            stitch_prob_3: Probability of stitching 3 consecutive utterances during training.
+            stitch_max_audio_frames: Maximum 50 Hz audio frames allowed for stitched items.
+            stitch_pause_min_frames: Minimum zero-frame pause gap inserted between utterances.
+            stitch_pause_max_frames: Maximum zero-frame pause gap inserted between utterances.
         """
         super().__init__()
         self.args = args
@@ -80,6 +96,38 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         self.group_by_length = bool(group_by_length)
         self.length_group_batch_size = max(1, int(length_group_batch_size))
         self.length_group_pool_batches = max(1, int(length_group_pool_batches))
+        self.extra_hf_dataset = extra_hf_dataset
+        self.extra_save_dtype = extra_save_dtype
+        self.extra_data_mix_ratio = float(
+            getattr(args, "extra_data_mix_ratio", 0.0)
+            if extra_data_mix_ratio is None
+            else extra_data_mix_ratio
+        )
+        self.stitch_prob_2 = float(
+            getattr(args, "stitch_prob_2", 0.0)
+            if stitch_prob_2 is None
+            else stitch_prob_2
+        )
+        self.stitch_prob_3 = float(
+            getattr(args, "stitch_prob_3", 0.0)
+            if stitch_prob_3 is None
+            else stitch_prob_3
+        )
+        self.stitch_max_audio_frames = int(
+            getattr(args, "stitch_max_audio_frames", 900)
+            if stitch_max_audio_frames is None
+            else stitch_max_audio_frames
+        )
+        self.stitch_pause_min_frames = int(
+            getattr(args, "stitch_pause_min_frames", 4)
+            if stitch_pause_min_frames is None
+            else stitch_pause_min_frames
+        )
+        self.stitch_pause_max_frames = int(
+            getattr(args, "stitch_pause_max_frames", 16)
+            if stitch_pause_max_frames is None
+            else stitch_pause_max_frames
+        )
         self._epoch = 0
 
     def _sample_buffer_len(
@@ -97,13 +145,12 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
             return 0
         return rng.randint(0, upper)
 
-    def _process_row(
-        self, row: dict, sample_counter: int, rng: random.Random
-    ) -> dict | None:
-        """Convert a Parquet row into model/collator tensors."""
+    def _parse_raw_row(self, row: dict, save_dtype=None) -> dict | None:
+        """Decode and validate a single Parquet row before stitching or buffer sampling."""
+        dtype = self.save_dtype if save_dtype is None else save_dtype
         embedding_bytes = row["embedding_bytes"]
         shape = row.get("shape")
-        audio_arr = np.frombuffer(embedding_bytes, dtype=self.save_dtype)
+        audio_arr = np.frombuffer(embedding_bytes, dtype=dtype)
         if audio_arr.size == 0:
             return None
         if shape is not None and len(shape) > 0:
@@ -122,7 +169,6 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
 
         bos_id = self.tokenizer.bos_token_id
         eos_id = self.tokenizer.eos_token_id
-        pad_id = self.tokenizer.pad_token_id
 
         tgt = [int(x) for x in row.get("en_input_ids", [])]
         if tgt and tgt[0] == bos_id:
@@ -132,19 +178,9 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         if not tgt:
             return None
 
-        # Layout: [<vi_en>] [BOS] target [EOS] [buffer slots]
-        src = [self.vi_en_token_id, bos_id]
-        src_length = len(src)
+        src_length = 2  # [<vi_en>, BOS]
         if src_length + len(tgt) + 1 > self.max_length:
             return None
-
-        max_room = self.max_length - (src_length + len(tgt) + 1)
-        k = self._sample_buffer_len(len(tgt), max_room, rng)
-        buffer_slots = [pad_id] * k
-
-        concatenated = src + tgt + [eos_id] + buffer_slots
-        active_length = len(concatenated)
-        target_tgt = [bos_id] + tgt + [eos_id]
 
         raw_syl = row.get("vi_syllable_count")
         if raw_syl is not None:
@@ -156,15 +192,111 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         en_token_count = int(raw_en_count) if raw_en_count is not None else len(tgt)
 
         return {
+            "audio_embeds": audio_embeds_tensor,
+            "tgt": tgt,
+            "vi_syllable_count": vi_syllable_count,
+            "en_token_count": en_token_count,
+            "en_text": row.get("en_text"),
+        }
+
+    def _build_sample_from_raw(
+        self, raw_item: dict, sample_counter: int, rng: random.Random
+    ) -> dict:
+        """Finalize token layout, random MASK buffer slots, and sample dict."""
+        bos_id = self.tokenizer.bos_token_id
+        eos_id = self.tokenizer.eos_token_id
+        pad_id = self.tokenizer.pad_token_id
+
+        tgt = raw_item["tgt"]
+        src = [self.vi_en_token_id, bos_id]
+        src_length = len(src)
+        max_room = self.max_length - (src_length + len(tgt) + 1)
+        k = self._sample_buffer_len(len(tgt), max_room, rng)
+        buffer_slots = [pad_id] * k
+
+        concatenated = src + tgt + [eos_id] + buffer_slots
+        active_length = len(concatenated)
+        target_tgt = [bos_id] + tgt + [eos_id]
+
+        return {
             "id": sample_counter,
             "source": torch.tensor(concatenated, dtype=torch.long),
             "target": torch.tensor(target_tgt, dtype=torch.long),
             "src_length": src_length,
             "active_length": active_length,
-            "precomputed_audio_embeds": audio_embeds_tensor,
-            "vi_syllable_count": vi_syllable_count,
-            "en_token_count": en_token_count,
+            "precomputed_audio_embeds": raw_item["audio_embeds"],
+            "vi_syllable_count": raw_item["vi_syllable_count"],
+            "en_token_count": raw_item["en_token_count"],
         }
+
+    def _merge_segments_if_fits(
+        self, segments: list[dict], pauses: list[int]
+    ) -> dict | None:
+        """Attempt to stitch ``segments`` separated by ``pauses`` within budgets.
+
+        Returns ``None`` if total audio frames exceed ``stitch_max_audio_frames``
+        or the re-tokenized English target exceeds ``max_length``.
+        """
+        if len(segments) == 1:
+            return segments[0]
+
+        total_frames = sum(int(s["audio_embeds"].size(0)) for s in segments) + sum(
+            pauses
+        )
+        if total_frames > self.stitch_max_audio_frames:
+            return None
+
+        texts: list[str] = []
+        for seg in segments:
+            raw_en = seg.get("en_text")
+            if raw_en is not None and str(raw_en).strip():
+                txt = str(raw_en).strip()
+            else:
+                txt = str(
+                    self.tokenizer.decode(seg["tgt"], skip_special_tokens=True)
+                ).strip()
+            if txt:
+                texts.append(txt)
+        merged_text = " ".join(texts).strip()
+        if not merged_text:
+            return None
+
+        merged_tgt = [
+            int(x) for x in self.tokenizer.encode(merged_text, add_special_tokens=False)
+        ]
+        bos_id = self.tokenizer.bos_token_id
+        eos_id = self.tokenizer.eos_token_id
+        if merged_tgt and merged_tgt[0] == bos_id:
+            merged_tgt = merged_tgt[1:]
+        if merged_tgt and merged_tgt[-1] == eos_id:
+            merged_tgt = merged_tgt[:-1]
+        if not merged_tgt or (2 + len(merged_tgt) + 1) > self.max_length:
+            return None
+
+        dim = int(segments[0]["audio_embeds"].size(-1))
+        parts: list[torch.Tensor] = []
+        for idx, seg in enumerate(segments):
+            parts.append(seg["audio_embeds"])
+            if idx < len(pauses) and pauses[idx] > 0:
+                parts.append(torch.zeros((pauses[idx], dim), dtype=torch.float32))
+        merged_audio = torch.cat(parts, dim=0)
+
+        return {
+            "audio_embeds": merged_audio,
+            "tgt": merged_tgt,
+            "vi_syllable_count": sum(int(s["vi_syllable_count"]) for s in segments),
+            "en_token_count": len(merged_tgt) + 1,
+            "en_text": merged_text,
+        }
+
+    def _process_row(
+        self, row: dict, sample_counter: int, rng: random.Random
+    ) -> dict | None:
+        """Convert a Parquet row into model/collator tensors."""
+        raw_item = self._parse_raw_row(row)
+        if raw_item is None:
+            return None
+        return self._build_sample_from_raw(raw_item, sample_counter, rng)
 
     @staticmethod
     def _flush_length_pool(
@@ -213,18 +345,141 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         rng.shuffle(buf)
         yield from buf
 
+    def _iter_mixed_raw_items(self, base_seed: int, rng: random.Random):
+        """Yield parsed raw items, optionally interleaving primary and extra shards."""
+        primary_iter = iter(self._iter_shuffled_rows(self.hf_dataset, rng))
+        use_extra = (
+            self.is_train
+            and self.extra_hf_dataset is not None
+            and self.extra_data_mix_ratio > 0.0
+        )
+        if not use_extra:
+            for row in primary_iter:
+                item = self._parse_raw_row(row, save_dtype=self.save_dtype)
+                if item is not None:
+                    yield item
+            return
+
+        mix_ratio = min(1.0, max(0.0, self.extra_data_mix_ratio))
+        extra_cycle = 0
+
+        def _new_extra_iter():
+            nonlocal extra_cycle
+            extra_rng = random.Random(base_seed + 10007 + extra_cycle * 1009)
+            extra_cycle += 1
+            return iter(self._iter_shuffled_rows(self.extra_hf_dataset, extra_rng))
+
+        if mix_ratio >= 1.0:
+            for row in _new_extra_iter():
+                item = self._parse_raw_row(row, save_dtype=self.extra_save_dtype)
+                if item is not None:
+                    yield item
+            return
+
+        extra_iter = _new_extra_iter()
+        extra_available = True
+        extra_yielded_in_cycle = 0
+
+        while True:
+            if extra_available and rng.random() < mix_ratio:
+                row = None
+                while extra_available:
+                    try:
+                        row = next(extra_iter)
+                        extra_yielded_in_cycle += 1
+                        break
+                    except StopIteration:
+                        if extra_yielded_in_cycle == 0:
+                            extra_available = False
+                            break
+                        extra_yielded_in_cycle = 0
+                        extra_iter = _new_extra_iter()
+                if row is not None:
+                    item = self._parse_raw_row(row, save_dtype=self.extra_save_dtype)
+                    if item is not None:
+                        yield item
+                    continue
+            try:
+                row = next(primary_iter)
+            except StopIteration:
+                break
+            item = self._parse_raw_row(row, save_dtype=self.save_dtype)
+            if item is not None:
+                yield item
+
+    def _iter_stitched_raw_items(self, raw_items_iter, rng: random.Random):
+        """Optionally stitch 2-3 consecutive utterances within frame/token budgets."""
+        do_stitch = self.is_train and (
+            self.stitch_prob_2 > 0.0 or self.stitch_prob_3 > 0.0
+        )
+        if not do_stitch:
+            yield from raw_items_iter
+            return
+
+        pause_min = max(0, self.stitch_pause_min_frames)
+        pause_max = max(pause_min, self.stitch_pause_max_frames)
+        carry: dict | None = None
+
+        while True:
+            if carry is not None:
+                first = carry
+                carry = None
+            else:
+                try:
+                    first = next(raw_items_iter)
+                except StopIteration:
+                    break
+
+            u = rng.random()
+            if u < self.stitch_prob_3:
+                target_k = 3
+            elif u < self.stitch_prob_3 + self.stitch_prob_2:
+                target_k = 2
+            else:
+                target_k = 1
+
+            if (
+                target_k == 1
+                or int(first["audio_embeds"].size(0)) >= self.stitch_max_audio_frames
+            ):
+                yield first
+                continue
+
+            group = [first]
+            pauses: list[int] = []
+            merged_current = first
+            while len(group) < target_k:
+                try:
+                    nxt = next(raw_items_iter)
+                except StopIteration:
+                    break
+                pause = rng.randint(pause_min, pause_max)
+                candidate = self._merge_segments_if_fits(
+                    group + [nxt], pauses + [pause]
+                )
+                if candidate is None:
+                    carry = nxt
+                    break
+                group.append(nxt)
+                pauses.append(pause)
+                merged_current = candidate
+
+            yield merged_current
+
     def __iter__(self):
         """Stream rows from the dataset, yielding processed samples."""
         worker_info = torch.utils.data.get_worker_info()
         worker_id = worker_info.id if worker_info is not None else 0
         epoch = self._epoch
         self._epoch += 1
-        rng = random.Random(self.seed + worker_id + epoch * 997)
+        base_seed = self.seed + worker_id + epoch * 997
+        rng = random.Random(base_seed)
         worker_cap = self._resolve_worker_sample_cap()
         if worker_cap == 0:
             return
 
-        row_stream = self._iter_shuffled_rows(self.hf_dataset, rng)
+        raw_stream = self._iter_mixed_raw_items(base_seed, rng)
+        item_stream = self._iter_stitched_raw_items(raw_stream, rng)
 
         use_length_grouping = (
             self.is_train
@@ -236,10 +491,8 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         pool: list[dict] = []
 
         yielded = 0
-        for sample_counter, row in enumerate(row_stream, 1):
-            sample = self._process_row(row, sample_counter, rng)
-            if sample is None:
-                continue
+        for sample_counter, raw_item in enumerate(item_stream, 1):
+            sample = self._build_sample_from_raw(raw_item, sample_counter, rng)
             if use_length_grouping:
                 pool.append(sample)
                 if len(pool) >= pool_size:
@@ -487,6 +740,33 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         length_group_batch_size = int(getattr(args, "length_group_batch_size", 64))
         length_group_pool_batches = int(getattr(args, "length_group_pool_batches", 16))
 
+        extra_hf = None
+        extra_save_dtype = np.float16
+        extra_dir = getattr(args, "extra_precomputed_data_dir", None) or ""
+        extra_mix_ratio = float(getattr(args, "extra_data_mix_ratio", 0.0) or 0.0)
+        if train and extra_dir and extra_mix_ratio > 0.0 and os.path.exists(extra_dir):
+            extra_train_files = sorted(
+                glob.glob(os.path.join(extra_dir, "data", "train", "*.parquet"))
+                or glob.glob(os.path.join(extra_dir, "train", "*.parquet"))
+                or glob.glob(os.path.join(extra_dir, "*.parquet"))
+            )
+            if extra_train_files:
+                extra_meta_path = os.path.join(extra_dir, "metadata.json")
+                if os.path.isfile(extra_meta_path):
+                    with open(extra_meta_path, encoding="utf-8") as f:
+                        extra_meta = json.load(f)
+                    extra_save_dtype = (
+                        np.float16
+                        if extra_meta.get("save_dtype", "float16") == "float16"
+                        else np.float32
+                    )
+                extra_hf = load_dataset(
+                    "parquet",
+                    data_files=extra_train_files,
+                    streaming=True,
+                    split="train",
+                )
+
         train_ds = (
             StreamingVi2EnMmBertDataset(
                 args=args,
@@ -503,6 +783,9 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
                 group_by_length=group_by_length,
                 length_group_batch_size=length_group_batch_size,
                 length_group_pool_batches=length_group_pool_batches,
+                extra_hf_dataset=extra_hf,
+                extra_save_dtype=extra_save_dtype,
+                extra_data_mix_ratio=extra_mix_ratio,
             )
             if train
             else None

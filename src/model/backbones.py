@@ -291,6 +291,41 @@ class ModernBertAdapter(BackboneAdapter):
         """
         self.model.model.compile(**compile_kwargs)
 
+    def set_local_attention(self, local_attention: int) -> None:
+        """Widen ModernBERT sliding-window attention span across all sliding layers.
+
+        Updates ``self.model.config.local_attention`` (used by SDPA mask builders)
+        and each sliding layer's cached ``attn.sliding_window`` (used by FlashAttention-2)
+        without altering ``rope_parameters``.
+
+        Args:
+            local_attention: Positive even total local attention window size.
+
+        Raises:
+            ValueError: If ``local_attention`` is not a positive even integer.
+        """
+        val = int(local_attention)
+        if val <= 0 or val % 2 != 0:
+            raise ValueError(
+                f"modernbert_local_attention must be a positive even integer, got {val}"
+            )
+        self.model.config.local_attention = val
+        inner = getattr(self.model, "model", None)
+        layers = getattr(inner, "layers", None)
+        if layers is not None:
+            layer_types = getattr(self.model.config, "layer_types", None) or []
+            for idx, layer in enumerate(layers):
+                attn = getattr(layer, "attn", None)
+                if attn is None:
+                    continue
+                is_sliding = (
+                    layer_types[idx] == "sliding_attention"
+                    if idx < len(layer_types)
+                    else getattr(layer, "attention_type", None) == "sliding_attention"
+                )
+                if is_sliding:
+                    attn.sliding_window = self.model.config.sliding_window + 1
+
     @staticmethod
     def _unpad_inputs(
         inputs_embeds: torch.Tensor, attention_mask: torch.Tensor

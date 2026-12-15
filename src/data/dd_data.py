@@ -172,6 +172,48 @@ class DiscreteDiffusionDataArguments:
             "help": "Pad concatenated text sequences to a multiple of this value."
         },
     )
+    extra_precomputed_data_dir: str | None = field(
+        default=None,
+        metadata={
+            "help": "Optional secondary precomputed Parquet directory for multi-domain mixing."
+        },
+    )
+    extra_data_mix_ratio: float = field(
+        default=0.0,
+        metadata={
+            "help": "Sampling probability of drawing training rows from extra_precomputed_data_dir."
+        },
+    )
+    stitch_prob_2: float = field(
+        default=0.0,
+        metadata={
+            "help": "Probability of stitching 2 consecutive utterances on the fly during training."
+        },
+    )
+    stitch_prob_3: float = field(
+        default=0.0,
+        metadata={
+            "help": "Probability of stitching 3 consecutive utterances on the fly during training."
+        },
+    )
+    stitch_max_audio_frames: int = field(
+        default=900,
+        metadata={
+            "help": "Maximum total 50 Hz audio frames allowed for a stitched training sample."
+        },
+    )
+    stitch_pause_min_frames: int = field(
+        default=4,
+        metadata={
+            "help": "Minimum zero-frame silence gap inserted between stitched utterances."
+        },
+    )
+    stitch_pause_max_frames: int = field(
+        default=16,
+        metadata={
+            "help": "Maximum zero-frame silence gap inserted between stitched utterances."
+        },
+    )
 
 
 def load_data(

@@ -11,6 +11,7 @@ from torch.nn.utils.rnn import pad_sequence
 from transformers import Wav2Vec2Model
 
 from .backbones import create_backbone_adapter
+from .modeling_dlm import AudioDownsampleBridge, project_audio_embeds_with_bridge
 from .remasking import LearnedRemaskingMixin
 from .syllable_length_predictor import (
     SyllableLengthPredictor,
@@ -188,15 +189,39 @@ class DiscreteDiffusionModelArguments:
             "help": "Precomputed audio embedding hidden dimension used when load_audio_encoder=False."
         },
     )
+    modernbert_local_attention: int | None = field(
+        default=None,
+        metadata={
+            "help": "Optional ModernBERT total sliding-window local attention span override (e.g. 1024)."
+        },
+    )
+    audio_downsample_factor: int = field(
+        default=1,
+        metadata={"help": "Temporal audio downsampling factor (1 or 2)."},
+    )
+    audio_projector_type: str = field(
+        default="linear",
+        metadata={"help": "Audio projector type ('linear' or 'conv_mlp')."},
+    )
 
     def __post_init__(self):
-        """Handle backward compatibility warnings and attribute setting."""
+        """Handle backward compatibility warnings and attribute validation."""
         if self.prefix_lm:
             warnings.warn(
                 'option prefix_lm is deprecated, use attention_strategy="prefix_lm" instead.',
                 stacklevel=2,
             )
             self.attention_strategy = "prefix_lm"
+        self.audio_downsample_factor = int(self.audio_downsample_factor)
+        self.audio_projector_type = str(self.audio_projector_type)
+        if self.audio_downsample_factor not in (1, 2):
+            raise ValueError(
+                f"audio_downsample_factor must be 1 or 2, got {self.audio_downsample_factor}"
+            )
+        if self.audio_projector_type not in ("linear", "conv_mlp"):
+            raise ValueError(
+                f"audio_projector_type must be 'linear' or 'conv_mlp', got {self.audio_projector_type!r}"
+            )
 
 
 class DiscreteDiffusionBase(LearnedRemaskingMixin, nn.Module):
@@ -589,6 +614,12 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         self.model = model
         self.config = model.config
         self.backbone_adapter = create_backbone_adapter(model)
+        local_attn = getattr(args, "modernbert_local_attention", None)
+        if local_attn is not None:
+            if hasattr(self.backbone_adapter, "set_local_attention"):
+                self.backbone_adapter.set_local_attention(int(local_attn))
+            self.config.local_attention = int(local_attn)
+            self.model.config.local_attention = int(local_attn)
         self.backbone_adapter.tie_weights()
         if args.lora:
             self.add_fake_layer()
@@ -655,6 +686,14 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
                 self.audio_encoder = None
 
             self.audio_projector = nn.Linear(audio_hidden_size, self.config.hidden_size)
+            downsample_factor = int(getattr(args, "audio_downsample_factor", 1) or 1)
+            projector_type = str(getattr(args, "audio_projector_type", "linear"))
+            if downsample_factor == 2 and projector_type == "conv_mlp":
+                self.audio_bridge = AudioDownsampleBridge(
+                    audio_hidden_size, self.config.hidden_size
+                )
+            else:
+                self.audio_bridge = None
 
             audio_fusion_strategy = getattr(args, "audio_fusion_strategy", "prefix")
             use_mod_emb = getattr(args, "use_modality_embedding", None)
@@ -741,6 +780,7 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
                 )
 
         else:
+            self.audio_bridge = None
             self.modality_embedding = None
 
         # length predictor
@@ -912,6 +952,66 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         length_logits = self.length_predictor(pooled_feature.to(feature))
         return length_logits
 
+    def project_audio_embeds(
+        self,
+        raw_audio_embeds: torch.Tensor,
+        audio_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project raw audio embeddings through ``audio_projector`` and optional 2x bridge.
+
+        Args:
+            raw_audio_embeds: Raw 50 Hz audio embeddings ``(B, T, D)``.
+            audio_mask: Optional frame validity mask ``(B, T)``.
+
+        Returns:
+            Tuple of ``(projected_audio_embeds, audio_attention_mask)``.
+        """
+        return project_audio_embeds_with_bridge(
+            self, raw_audio_embeds, audio_mask=audio_mask
+        )
+
+    def _resolve_raw_and_project_audio(
+        self,
+        *,
+        precomputed_audio_embeds: torch.Tensor | None = None,
+        precomputed_audio_mask: torch.Tensor | None = None,
+        audio_features: torch.Tensor | None = None,
+        audio_attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Encode raw waveforms when needed and route audio through ``project_audio_embeds``."""
+        if not self.has_audio_encoder:
+            return None, None
+        if precomputed_audio_embeds is not None:
+            return self.project_audio_embeds(
+                precomputed_audio_embeds, audio_mask=precomputed_audio_mask
+            )
+        if audio_features is None:
+            return None, None
+        if self.audio_encoder is None:
+            raise RuntimeError(
+                "Raw audio_features were passed at runtime, but audio_encoder is "
+                "not loaded (load_audio_encoder=False). Pass precomputed_audio_embeds "
+                "or set load_audio_encoder=True."
+            )
+        with torch.no_grad():
+            audio_outputs = self.audio_encoder(
+                audio_features, attention_mask=audio_attention_mask
+            )
+            raw_audio_embeds = audio_outputs.last_hidden_state
+        if audio_attention_mask is not None:
+            if (
+                hasattr(audio_outputs, "attention_mask")
+                and audio_outputs.attention_mask is not None
+            ):
+                raw_audio_attn = audio_outputs.attention_mask.int()
+            else:
+                raw_audio_attn = self.audio_encoder._get_feature_vector_attention_mask(
+                    raw_audio_embeds.size(1), audio_attention_mask
+                ).int()
+        else:
+            raw_audio_attn = None
+        return self.project_audio_embeds(raw_audio_embeds, audio_mask=raw_audio_attn)
+
     def forward(
         self,
         prev_output_tokens,
@@ -975,24 +1075,13 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
         if hasattr(self, "backbone") and self.backbone is not None:
             audio_embeds = projected_audio_hidden
             audio_attn = projected_audio_mask
-            if audio_embeds is not None:
-                pass
-            elif self.has_audio_encoder and precomputed_audio_embeds is not None:
-                audio_embeds = self.audio_projector(precomputed_audio_embeds)
-                audio_attn = precomputed_audio_mask
-            elif self.has_audio_encoder and audio_features is not None:
-                if self.audio_encoder is None:
-                    raise RuntimeError(
-                        "Raw audio_features were passed at runtime, but audio_encoder is "
-                        "not loaded (load_audio_encoder=False). Pass precomputed_audio_embeds "
-                        "or set load_audio_encoder=True."
-                    )
-                with torch.no_grad():
-                    audio_outputs = self.audio_encoder(
-                        audio_features, attention_mask=audio_attention_mask
-                    )
-                    audio_embeds = audio_outputs.last_hidden_state
-                audio_embeds = self.audio_projector(audio_embeds)
+            if audio_embeds is None:
+                audio_embeds, audio_attn = self._resolve_raw_and_project_audio(
+                    precomputed_audio_embeds=precomputed_audio_embeds,
+                    precomputed_audio_mask=precomputed_audio_mask,
+                    audio_features=audio_features,
+                    audio_attention_mask=audio_attention_mask,
+                )
 
             if (
                 projected_audio_hidden is None
@@ -1030,65 +1119,14 @@ class DiscreteDiffusionXLMRModel(DiscreteDiffusionBase):
 
         audio_fusion_strategy = getattr(self.args, "audio_fusion_strategy", "prefix")
 
-        audio_embeds = None
-        audio_attn = None
-        T_audio = 0
-
         # Resolve audio features
-        if self.has_audio_encoder and precomputed_audio_embeds is not None:
-            # Fast path: use pre-computed encoder output, only apply trainable projector
-            proj_dtype = self.audio_projector.weight.dtype
-            if precomputed_audio_embeds.dtype != proj_dtype:
-                precomputed_audio_embeds = precomputed_audio_embeds.to(dtype=proj_dtype)
-            audio_embeds = self.audio_projector(
-                precomputed_audio_embeds
-            )  # (B, T_audio, hidden_size)
-            T_audio = audio_embeds.size(1)
-
-            if precomputed_audio_mask is not None:
-                audio_attn = precomputed_audio_mask.int()
-            else:
-                audio_attn = torch.ones(
-                    audio_embeds.size(0),
-                    T_audio,
-                    dtype=torch.int,
-                    device=audio_embeds.device,
-                )
-        elif self.has_audio_encoder and audio_features is not None:
-            if self.audio_encoder is None:
-                raise RuntimeError(
-                    "Raw audio_features were passed at runtime, but audio_encoder is "
-                    "not loaded (load_audio_encoder=False). Pass precomputed_audio_embeds "
-                    "or set load_audio_encoder=True."
-                )
-            with torch.no_grad():
-                audio_outputs = self.audio_encoder(
-                    audio_features, attention_mask=audio_attention_mask
-                )
-                audio_embeds = audio_outputs.last_hidden_state  # (B, T_audio, D_audio)
-            audio_embeds = self.audio_projector(
-                audio_embeds
-            )  # (B, T_audio, hidden_size)
-            T_audio = audio_embeds.size(1)
-
-            # Create audio attention mask
-            if audio_attention_mask is not None:
-                if (
-                    hasattr(audio_outputs, "attention_mask")
-                    and audio_outputs.attention_mask is not None
-                ):
-                    audio_attn = audio_outputs.attention_mask.int()
-                else:
-                    audio_attn = self.audio_encoder._get_feature_vector_attention_mask(
-                        T_audio, audio_attention_mask
-                    ).int()
-            else:
-                audio_attn = torch.ones(
-                    audio_embeds.size(0),
-                    T_audio,
-                    dtype=torch.int,
-                    device=audio_embeds.device,
-                )
+        audio_embeds, audio_attn = self._resolve_raw_and_project_audio(
+            precomputed_audio_embeds=precomputed_audio_embeds,
+            precomputed_audio_mask=precomputed_audio_mask,
+            audio_features=audio_features,
+            audio_attention_mask=audio_attention_mask,
+        )
+        T_audio = audio_embeds.size(1) if audio_embeds is not None else 0
 
         if audio_embeds is not None and hasattr(self, "audio_resampler"):
             audio_embeds = self.audio_resampler(audio_embeds, audio_mask=audio_attn)

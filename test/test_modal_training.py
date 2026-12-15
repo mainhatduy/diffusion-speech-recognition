@@ -27,6 +27,7 @@ from modal_app.train_app import (
     compute_shard_ranges,
     partition_files,
     resolve_gpu_spec,
+    select_best_sweep_entry,
     strip_envit5_prefix,
 )
 from model.backbones import ModernBertAdapter
@@ -426,3 +427,54 @@ def test_strip_envit5_prefix():
     assert strip_envit5_prefix("en: Hello world.") == "Hello world."
     assert strip_envit5_prefix("EN:   Another test.") == "Another test."
     assert strip_envit5_prefix("No prefix here.") == "No prefix here."
+
+
+def test_select_best_sweep_entry_ranking():
+    """Verify select_best_sweep_entry ranks by norm BLEU-4, raw BLEU-4, then chrF++."""
+    import pytest
+
+    with pytest.raises(ValueError, match="non-empty"):
+        select_best_sweep_entry([])
+
+    entries = [
+        {"name": "a", "summary": {"bleu-4": 9.1, "bleu-4-raw": 9.0, "chrf++": 31.0}},
+        {"name": "b", "summary": {"bleu-4": 9.5, "bleu-4-raw": 9.2, "chrf++": 30.0}},
+        {"name": "c", "summary": {"bleu-4": 9.5, "bleu-4-raw": 9.4, "chrf++": 29.0}},
+    ]
+    assert select_best_sweep_entry(entries)["name"] == "c"
+
+
+def test_phase3_gen_config_parses_cleanly():
+    """Verify configs/vi2en_mmbert_v2_gen.json parses Phase 3 settings cleanly."""
+    import json
+
+    from transformers import HfArgumentParser
+
+    from data.dd_data import DiscreteDiffusionDataArguments
+    from dd_generator import DiscreteDiffusionGeneratorArguments
+    from trainer.dd_trainer import DiscreteDiffusionTrainingArguments
+
+    cfg_path = PROJECT_ROOT / "configs" / "vi2en_mmbert_v2_gen.json"
+    with open(cfg_path, encoding="utf-8") as f:
+        raw = json.load(f)
+    raw["bf16"] = False
+    raw["bf16_full_eval"] = False
+    raw["use_cpu"] = True
+
+    parser = HfArgumentParser(
+        (
+            DiscreteDiffusionDataArguments,
+            DiscreteDiffusionModelArguments,
+            DiscreteDiffusionTrainingArguments,
+            DiscreteDiffusionGeneratorArguments,
+        )
+    )
+    data_args, model_args, train_args, _gen_args = parser.parse_dict(
+        raw, allow_extra_keys=False
+    )
+    assert model_args.modernbert_local_attention == 1536
+    assert model_args.audio_downsample_factor == 2
+    assert data_args.stitch_max_audio_frames == 1200
+    assert data_args.extra_data_mix_ratio == 0.35
+    assert train_args.max_steps == 5500
+    assert train_args.load_best_model_at_end is False

@@ -27,6 +27,7 @@ from modal_app.train_app import (
     compute_shard_ranges,
     partition_files,
     resolve_gpu_spec,
+    strip_envit5_prefix,
 )
 from model.backbones import ModernBertAdapter
 from model.dd_model import (
@@ -418,3 +419,10 @@ def test_prefix_config_parses_l40s_settings():
     assert raw["dataloader_pin_memory"] is True
     assert train_args.dataloader_prefetch_factor == 4
     assert train_args.dataloader_persistent_workers is True
+
+
+def test_strip_envit5_prefix():
+    """Verify strip_envit5_prefix cleans leading 'en:' labels from EnviT5 outputs."""
+    assert strip_envit5_prefix("en: Hello world.") == "Hello world."
+    assert strip_envit5_prefix("EN:   Another test.") == "Another test."
+    assert strip_envit5_prefix("No prefix here.") == "No prefix here."

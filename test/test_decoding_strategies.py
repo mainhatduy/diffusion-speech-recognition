@@ -12,7 +12,11 @@ from torch import nn
 from transformers import ModernBertConfig, PreTrainedTokenizerFast
 
 from model.configuration_dlm import DiscreteDiffusionConfig
-from model.modeling_dlm import DiscreteDiffusionModel, decoder_out_t
+from model.modeling_dlm import (
+    DiscreteDiffusionModel,
+    build_window_rep_exempt_ids,
+    decoder_out_t,
+)
 from model.pruned_tokenizer import DEFAULT_TASK_TOKEN, PrunedTokenizer
 
 
@@ -429,3 +433,94 @@ def test_sampling_and_temperature_annealing():
         confidence_criterion="margin",
     )
     assert out.output_tokens[0, -1].item() == tok.pad_token_id
+
+
+def test_window_rep_penalty_targets_non_stopwords_and_preserves_prefix():
+    """Verify window_rep_penalty suppresses nearby content repeats but spares stopwords/prefix."""
+    tok = _build_pruned_tokenizer()
+    model = _make_model(tok)
+    vi_en_id = tok.convert_tokens_to_ids(DEFAULT_TASK_TOKEN)
+    the_id = tok.convert_tokens_to_ids("the")
+    cat_id = tok.convert_tokens_to_ids("cat")
+    sat_id = tok.convert_tokens_to_ids("sat")
+    comma_id = tok.convert_tokens_to_ids(",")
+
+    exempt_ids = build_window_rep_exempt_ids(tok)
+    assert the_id in exempt_ids
+    assert comma_id in exempt_ids
+    assert cat_id not in exempt_ids
+    assert vi_en_id in exempt_ids
+
+    # Canvas: [<vi_en>, <bos>, cat, ,, MASK, <pad>] — comma separates cat from MASK.
+    state, partial_mask = _make_decoder_state(
+        tok, [cat_id, comma_id, tok.mask_token_id], pad_tail=1, max_step=4, step=3
+    )
+    vocab_size = len(tok)
+
+    def _comma_list_logits(*args, **kwargs):
+        out = torch.full((1, state.output_tokens.size(1), vocab_size), -10.0)
+        out[0, 2, cat_id] = 5.0
+        out[0, 3, comma_id] = 5.0
+        out[0, 4, cat_id] = 2.4  # would repeat "cat, cat" unless window-penalized
+        out[0, 4, sat_id] = 2.0
+        return out
+
+    with patch.object(model, "forward", side_effect=_comma_list_logits):
+        # Without window penalty, cat wins at slot 4 (not adjacent due to comma).
+        unpen = model.denoise_step(
+            _make_decoder_state(
+                tok,
+                [cat_id, comma_id, tok.mask_token_id],
+                pad_tail=1,
+                max_step=4,
+                step=3,
+            )[0],
+            partial_mask,
+            strategy="reparam-uncond-deterministic-cosine",
+            adjacent_rep_penalty=1.5,
+            window_rep_penalty=1.0,
+        )
+        assert unpen.output_tokens[0, 4].item() == cat_id
+
+        # With window_rep_penalty=1.5 and rep_window_size=4, sat beats repeated cat.
+        pen = model.denoise_step(
+            _make_decoder_state(
+                tok,
+                [cat_id, comma_id, tok.mask_token_id],
+                pad_tail=1,
+                max_step=4,
+                step=3,
+            )[0],
+            partial_mask,
+            strategy="reparam-uncond-deterministic-cosine",
+            window_rep_penalty=1.5,
+            rep_window_size=4,
+            window_rep_exempt_ids=exempt_ids,
+        )
+        assert pen.output_tokens[0, 4].item() == sat_id
+        assert pen.output_tokens[0, :2].tolist() == [vi_en_id, tok.bos_token_id]
+        assert pen.output_tokens[0, -1].item() == tok.pad_token_id
+
+    # Stopwords inside the window remain unpenalized when exempt_ids is supplied.
+    sw_state, sw_partial = _make_decoder_state(
+        tok, [the_id, comma_id, tok.mask_token_id], pad_tail=1, max_step=4, step=3
+    )
+
+    def _stopword_logits(*args, **kwargs):
+        out = torch.full((1, sw_state.output_tokens.size(1), vocab_size), -10.0)
+        out[0, 2, the_id] = 5.0
+        out[0, 3, comma_id] = 5.0
+        out[0, 4, the_id] = 2.4
+        out[0, 4, sat_id] = 2.0
+        return out
+
+    with patch.object(model, "forward", side_effect=_stopword_logits):
+        sw_out = model.denoise_step(
+            sw_state,
+            sw_partial,
+            strategy="reparam-uncond-deterministic-cosine",
+            window_rep_penalty=2.0,
+            rep_window_size=4,
+            window_rep_exempt_ids=exempt_ids,
+        )
+        assert sw_out.output_tokens[0, 4].item() == the_id

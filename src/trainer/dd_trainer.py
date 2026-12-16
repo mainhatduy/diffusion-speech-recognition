@@ -1,5 +1,6 @@
 """Custom Trainer, callbacks, and training arguments for discrete diffusion."""
 
+import contextlib
 import json
 import math
 import os
@@ -62,6 +63,52 @@ class DiscreteDiffusionArguments(TrainingArguments):
         metadata={
             "help": "Divide diffusion timestep loss weight by num_diffusion_timesteps so loss is on ~cross-entropy scale."
         },
+    )
+    antithetic_timesteps: bool = field(
+        default=False,
+        metadata={
+            "help": "Pair coupled diffusion timesteps as t2 = (T + 1) - t1 while preserving Uniform{1..T} marginals."
+        },
+    )
+    audio_time_mask_prob: float = field(
+        default=0.0,
+        metadata={
+            "help": "Probability of applying time masking SpecAugment per sequence."
+        },
+    )
+    audio_num_time_masks: int = field(
+        default=2,
+        metadata={
+            "help": "Number of contiguous time spans zeroed when SpecAugment triggers."
+        },
+    )
+    audio_max_time_mask_ratio: float = field(
+        default=0.10,
+        metadata={
+            "help": "Maximum single time-mask width as a fraction of valid audio frames."
+        },
+    )
+    audio_channel_dropout: float = field(
+        default=0.0,
+        metadata={
+            "help": "Feature-channel dropout probability applied across valid audio frames."
+        },
+    )
+    audio_noise_std: float = field(
+        default=0.0,
+        metadata={
+            "help": "Stddev of additive Gaussian noise applied to valid audio embedding frames."
+        },
+    )
+    use_ema: bool = field(
+        default=False,
+        metadata={
+            "help": "Maintain EMA shadow weights updated on accepted optimizer steps."
+        },
+    )
+    ema_decay: float = field(
+        default=0.999,
+        metadata={"help": "Target EMA decay rate (with bias-corrected warmup)."},
     )
 
 
@@ -297,7 +344,11 @@ class DiscreteDiffusionTrainer(Trainer):
         self.generator = generator
         self.eval_compute_loss = True
         self._consecutive_nonfinite_steps = 0
+        self._total_nonfinite_skipped_steps = 0
         self._max_consecutive_nonfinite_steps = 5
+        self._ema_shadow: dict[str, torch.Tensor] = {}
+        self._ema_accepted_steps = 0
+        self._ema_swapped = False
         if self.optimizer is not None:
             self._wrap_optimizer_with_nan_guard()
         if getattr(self.args, "push_to_hub", False):
@@ -325,6 +376,7 @@ class DiscreteDiffusionTrainer(Trainer):
         def _guarded_step(opt_self, *args, **kwargs):
             if self._has_nonfinite_grads(opt_self):
                 self._consecutive_nonfinite_steps += 1
+                self._total_nonfinite_skipped_steps += 1
                 opt_self.zero_grad(set_to_none=True)
                 step_num = getattr(getattr(self, "state", None), "global_step", "?")
                 print(
@@ -344,16 +396,79 @@ class DiscreteDiffusionTrainer(Trainer):
                     )
                 return None
             self._consecutive_nonfinite_steps = 0
-            return orig_step(*args, **kwargs)
+            step_result = orig_step(*args, **kwargs)
+            self._update_ema()
+            return step_result
 
         optimizer.step = types.MethodType(_guarded_step, optimizer)
         optimizer._diffspeech_nan_guarded = True
 
+    def _update_ema(self) -> None:
+        """Update float32 EMA shadow weights after an accepted optimizer step."""
+        if not bool(getattr(self.args, "use_ema", False)):
+            return
+        raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+        if not self._ema_shadow:
+            self._ema_shadow = {
+                name: param.detach().float().clone()
+                for name, param in raw_model.named_parameters()
+                if param.requires_grad
+            }
+        step = self._ema_accepted_steps
+        target_decay = float(getattr(self.args, "ema_decay", 0.999))
+        effective_decay = min(target_decay, (1.0 + step) / (10.0 + step))
+        one_minus_decay = 1.0 - effective_decay
+        with torch.no_grad():
+            for name, param in raw_model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                shadow = self._ema_shadow.get(name)
+                if shadow is None or shadow.device != param.device:
+                    self._ema_shadow[name] = param.detach().float().clone()
+                else:
+                    shadow.lerp_(param.detach().float(), one_minus_decay)
+        self._ema_accepted_steps += 1
+
+    @contextlib.contextmanager
+    def _use_ema_weights(self):
+        """Temporarily swap EMA shadow weights into the model and always restore."""
+        if (
+            not bool(getattr(self.args, "use_ema", False))
+            or not self._ema_shadow
+            or self._ema_swapped
+        ):
+            yield
+            return
+        raw_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+        backups: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, param in raw_model.named_parameters():
+                if name in self._ema_shadow:
+                    backups[name] = param.detach().clone()
+                    param.data.copy_(
+                        self._ema_shadow[name].to(
+                            device=param.device, dtype=param.dtype
+                        )
+                    )
+        self._ema_swapped = True
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for name, param in raw_model.named_parameters():
+                    if name in backups:
+                        param.data.copy_(backups[name])
+            self._ema_swapped = False
+
     @staticmethod
     def _is_audio_bridge_param(name: str) -> bool:
-        """Return True when ``name`` belongs to ``audio_projector`` or ``modality_embedding``."""
+        """Return True when ``name`` belongs to ``audio_projector``, ``audio_bridge``, or ``modality_embedding``."""
         parts = name.split(".")
-        return "audio_projector" in parts or "modality_embedding" in parts
+        return (
+            "audio_projector" in parts
+            or "audio_bridge" in parts
+            or "modality_embedding" in parts
+        )
 
     def create_optimizer(self, model=None):
         """Build optimizer with decay/no-decay groups and differential audio-bridge LR.
@@ -593,6 +708,101 @@ class DiscreteDiffusionTrainer(Trainer):
         else:
             return super().get_test_dataloader(test_dataset)
 
+    def _sample_coupled_timesteps(
+        self, batch_size: int, num_timesteps: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sample coupled diffusion timesteps ``(t1, t2)`` in ``{1..num_timesteps}``."""
+        if self.args.mask_ratio_sampler == "diffusion":
+            if bool(getattr(self.args, "antithetic_timesteps", False)):
+                t1 = torch.randint(1, num_timesteps + 1, (batch_size,), device=device)
+                t2 = (num_timesteps + 1) - t1
+                return t1, t2
+            t1, t2 = torch.randint(
+                1, num_timesteps + 1, (2 * batch_size,), device=device
+            ).chunk(2)
+            return t1, t2
+        if self.args.mask_ratio_sampler.startswith("fixed"):
+            ratio = float(self.args.mask_ratio_sampler[5:])
+            t1, t2 = torch.tensor(
+                [math.ceil(ratio * num_timesteps)] * (2 * batch_size),
+                device=device,
+                dtype=torch.long,
+            ).chunk(2)
+            return t1, t2
+        raise ValueError(
+            f"Unsupported mask_ratio_sampler={self.args.mask_ratio_sampler!r}"
+        )
+
+    def _apply_audio_specaugment(
+        self,
+        audio_embeds: torch.Tensor,
+        audio_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Apply SpecAugment (time mask, channel dropout, Gaussian noise) within valid frames."""
+        time_mask_prob = float(getattr(self.args, "audio_time_mask_prob", 0.0))
+        num_time_masks = int(getattr(self.args, "audio_num_time_masks", 2))
+        max_time_ratio = float(getattr(self.args, "audio_max_time_mask_ratio", 0.10))
+        channel_dropout = float(getattr(self.args, "audio_channel_dropout", 0.0))
+        noise_std = float(getattr(self.args, "audio_noise_std", 0.0))
+
+        if time_mask_prob <= 0.0 and channel_dropout <= 0.0 and noise_std <= 0.0:
+            return audio_embeds
+
+        bsz, seq_len, dim = audio_embeds.shape
+        aug = audio_embeds.clone()
+        if audio_mask is not None:
+            valid_mask = audio_mask.bool()
+        else:
+            valid_mask = torch.ones((bsz, seq_len), dtype=torch.bool, device=aug.device)
+        valid_f = valid_mask.unsqueeze(-1).to(dtype=aug.dtype)
+
+        if 0.0 < channel_dropout < 1.0:
+            keep_prob = 1.0 - channel_dropout
+            ch_mask = (
+                torch.rand((bsz, 1, dim), device=aug.device, dtype=torch.float32)
+                >= channel_dropout
+            ).to(dtype=aug.dtype) / keep_prob
+            aug = aug * ch_mask
+        elif channel_dropout >= 1.0:
+            aug = aug * 0.0
+
+        if noise_std > 0.0:
+            aug = aug + (torch.randn_like(aug) * noise_std) * valid_f
+
+        if time_mask_prob > 0.0 and num_time_masks > 0 and max_time_ratio > 0.0:
+            for idx in range(bsz):
+                valid_len = int(valid_mask[idx].sum().item())
+                if valid_len <= 1:
+                    continue
+                if torch.rand((), device=aug.device).item() >= time_mask_prob:
+                    continue
+                max_w = max(1, int(valid_len * max_time_ratio))
+                is_contiguous = bool(valid_mask[idx, :valid_len].all().item())
+                valid_positions = (
+                    None if is_contiguous else valid_mask[idx].nonzero(as_tuple=True)[0]
+                )
+                for _ in range(num_time_masks):
+                    width = min(
+                        valid_len,
+                        int(torch.randint(1, max_w + 1, (), device=aug.device).item()),
+                    )
+                    max_start = valid_len - width
+                    start = (
+                        int(
+                            torch.randint(
+                                0, max_start + 1, (), device=aug.device
+                            ).item()
+                        )
+                        if max_start > 0
+                        else 0
+                    )
+                    if valid_positions is None:
+                        aug[idx, start : start + width] = 0.0
+                    else:
+                        aug[idx, valid_positions[start : start + width]] = 0.0
+
+        return aug * valid_f
+
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         """Compute training or evaluation loss for discrete diffusion.
 
@@ -639,21 +849,11 @@ class DiscreteDiffusionTrainer(Trainer):
                 )
 
         # couple
-        if self.args.mask_ratio_sampler == "diffusion":
-            t1, t2 = torch.randint(
-                1,
-                raw_model.args.num_diffusion_timesteps + 1,
-                (2 * target.size(0),),
-                device=target.device,
-            ).chunk(2)
-        elif self.args.mask_ratio_sampler.startswith("fixed"):
-            ratio = float(self.args.mask_ratio_sampler[5:])
-            t1, t2 = torch.tensor(
-                [math.ceil(ratio * raw_model.args.num_diffusion_timesteps)]
-                * (2 * target.size(0)),
-                device=target.device,
-                dtype=torch.long,
-            ).chunk(2)
+        t1, t2 = self._sample_coupled_timesteps(
+            target.size(0),
+            raw_model.args.num_diffusion_timesteps,
+            target.device,
+        )
 
         if "maskable_mask" in inputs["net_input"]:
             maskable_mask = inputs["net_input"]["maskable_mask"].bool()
@@ -689,6 +889,10 @@ class DiscreteDiffusionTrainer(Trainer):
             precomputed_audio_embeds = precomputed_audio_embeds.repeat(2, 1, 1)
         if precomputed_audio_mask is not None:
             precomputed_audio_mask = precomputed_audio_mask.repeat(2, 1)
+        if model.training and precomputed_audio_embeds is not None:
+            precomputed_audio_embeds = self._apply_audio_specaugment(
+                precomputed_audio_embeds, precomputed_audio_mask
+            )
 
         if self.args.mask_on_paddings:
             attention_mask = torch.ones_like(x_t)
@@ -708,24 +912,31 @@ class DiscreteDiffusionTrainer(Trainer):
         )
 
         num_timesteps = raw_model.args.num_diffusion_timesteps
-        weight = {
-            "linear": (
-                num_timesteps - (t - 1)
-            ),  # num_timesteps * (1 - (t-1)/num_timesteps)
-            "constant": num_timesteps,
-        }[self.args.weighting][:, None].float()
+        if self.args.weighting == "linear":
+            weight = (num_timesteps - (t - 1))[:, None].float()
+        elif self.args.weighting in ("constant", "elbo"):
+            weight = torch.full(
+                (t.size(0), 1), float(num_timesteps), device=t.device, dtype=torch.float
+            )
+        else:
+            raise ValueError(f"Unsupported loss weighting={self.args.weighting!r}")
         normalize_loss = bool(getattr(self.args, "normalize_diffusion_loss", False))
         if normalize_loss:
             weight = weight / float(num_timesteps)
         weight = weight.expand(loss_mask.size())[loss_mask]
-        # cnt_weight = loss_mask.sum(-1)[:, None].expand(loss_mask.size())[loss_mask]
-        # cnt_weight = x_t.size(-1)
-        cnt_weight = (
-            maskable_mask.repeat(2, 1)
-            .sum(dim=-1)[:, None]
-            .expand(loss_mask.size())[loss_mask]
-            .clamp(min=1)
-        )
+        if self.args.weighting == "elbo":
+            cnt_weight = (
+                loss_mask.sum(dim=-1, keepdim=True)
+                .expand(loss_mask.size())[loss_mask]
+                .clamp(min=1)
+            )
+        else:
+            cnt_weight = (
+                maskable_mask.repeat(2, 1)
+                .sum(dim=-1)[:, None]
+                .expand(loss_mask.size())[loss_mask]
+                .clamp(min=1)
+            )
         if not loss_mask.any():
             diffusion_loss = logits.sum() * 0.0
         else:
@@ -814,24 +1025,25 @@ class DiscreteDiffusionTrainer(Trainer):
         else:
             supported_classes = (PreTrainedModel,)
 
-        if not isinstance(self.model, supported_classes):
-            if state_dict is None:
-                state_dict = self.model.state_dict()
+        with self._use_ema_weights():
+            if not isinstance(self.model, supported_classes):
+                if state_dict is None:
+                    state_dict = self.model.state_dict()
 
-            if isinstance(
-                self.accelerator.unwrap_model(self.model, keep_torch_compile=False),
-                supported_classes,
-            ):
-                self.accelerator.unwrap_model(
-                    self.model, keep_torch_compile=False
-                ).save_pretrained(output_dir, state_dict=state_dict)
+                if isinstance(
+                    self.accelerator.unwrap_model(self.model, keep_torch_compile=False),
+                    supported_classes,
+                ):
+                    self.accelerator.unwrap_model(
+                        self.model, keep_torch_compile=False
+                    ).save_pretrained(output_dir, state_dict=state_dict)
+                else:
+                    logger.info(
+                        "Trainer.model is not a `PreTrainedModel`, saving its state dict with torch.save to avoid safetensors shared memory error."
+                    )
+                    torch.save(state_dict, os.path.join(output_dir, WEIGHTS_NAME))
             else:
-                logger.info(
-                    "Trainer.model is not a `PreTrainedModel`, saving its state dict with torch.save to avoid safetensors shared memory error."
-                )
-                torch.save(state_dict, os.path.join(output_dir, WEIGHTS_NAME))
-        else:
-            self.model.save_pretrained(output_dir, state_dict=state_dict)
+                self.model.save_pretrained(output_dir, state_dict=state_dict)
 
         if self.processing_class is not None:
             self.processing_class.save_pretrained(output_dir)
@@ -855,6 +1067,9 @@ class DiscreteDiffusionTrainer(Trainer):
             getattr(raw_args, "length_mode", "legacy") == "syllable"
             or getattr(raw_args, "tokenizer_type", "auto") == "pruned"
             or getattr(raw_args, "dataset_type", "") == "vi2en_mmbert"
+            or getattr(raw_args, "modernbert_local_attention", None) is not None
+            or int(getattr(raw_args, "audio_downsample_factor", 1) or 1) != 1
+            or getattr(raw_args, "audio_projector_type", "linear") != "linear"
         ):
             _save_xlmr_checkpoint_config(raw_model, output_dir, self.args)
 
@@ -874,7 +1089,8 @@ class DiscreteDiffusionTrainer(Trainer):
             eval_dataset if eval_dataset is not None else self.eval_dataset
         )
         try:
-            result = super().evaluate(eval_dataset, ignore_keys, metric_key_prefix)
+            with self._use_ema_weights():
+                result = super().evaluate(eval_dataset, ignore_keys, metric_key_prefix)
         finally:
             self._current_eval_dataset = None
         return result
@@ -2091,10 +2307,12 @@ class SyllableLengthTrainer(DiscreteDiffusionTrainer):
 def _save_xlmr_checkpoint_config(
     raw_model: nn.Module, target_dir: str, train_args: Any = None
 ) -> None:
-    """Write or update ``config.json`` in ``target_dir`` for ``DiscreteDiffusionXLMRModel``."""
+    """Write or update ``config.json`` and ``model_args.json`` in ``target_dir``."""
     from model.configuration_dlm import DiscreteDiffusionConfig
+    from utils import argument_filter
 
     config_path = os.path.join(target_dir, "config.json")
+    model_args_path = os.path.join(target_dir, "model_args.json")
     model_args = getattr(raw_model, "args", None)
     ratio, buf_min, max_tgt = resolve_infer_buffer_params(raw_model)
     cov_target = float(
@@ -2104,6 +2322,21 @@ def _save_xlmr_checkpoint_config(
             getattr(getattr(raw_model, "config", None), "length_coverage_target", 0.97),
         )
     )
+    local_attn = getattr(model_args, "modernbert_local_attention", None)
+    downsample_factor = int(getattr(model_args, "audio_downsample_factor", 1) or 1)
+    projector_type = str(getattr(model_args, "audio_projector_type", "linear"))
+
+    model_args_payload = (
+        argument_filter(dict(vars(model_args)))
+        if model_args is not None and hasattr(model_args, "__dict__")
+        else {}
+    )
+    if local_attn is not None:
+        model_args_payload["modernbert_local_attention"] = int(local_attn)
+    model_args_payload["audio_downsample_factor"] = downsample_factor
+    model_args_payload["audio_projector_type"] = projector_type
+    with open(model_args_path, "w", encoding="utf-8") as f:
+        json.dump(model_args_payload, f, indent=2)
 
     if os.path.isfile(config_path):
         with open(config_path, encoding="utf-8") as f:
@@ -2111,6 +2344,12 @@ def _save_xlmr_checkpoint_config(
         cfg_dict["infer_buffer_ratio"] = ratio
         cfg_dict["infer_buffer_min"] = buf_min
         cfg_dict["length_coverage_target"] = cov_target
+        if local_attn is not None:
+            cfg_dict["modernbert_local_attention"] = int(local_attn)
+            if isinstance(cfg_dict.get("backbone_config"), dict):
+                cfg_dict["backbone_config"]["local_attention"] = int(local_attn)
+        cfg_dict["audio_downsample_factor"] = downsample_factor
+        cfg_dict["audio_projector_type"] = projector_type
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(cfg_dict, f, indent=2)
         return
@@ -2152,6 +2391,9 @@ def _save_xlmr_checkpoint_config(
         ),
         load_audio_encoder=getattr(model_args, "load_audio_encoder", True),
         audio_hidden_size=getattr(model_args, "audio_hidden_size", None),
+        modernbert_local_attention=local_attn,
+        audio_downsample_factor=downsample_factor,
+        audio_projector_type=projector_type,
         dataset_type=getattr(model_args, "dataset_type", "vi2en_mmbert"),
         audio_encoder_name=getattr(
             model_args,

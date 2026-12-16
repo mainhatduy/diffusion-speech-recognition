@@ -44,6 +44,9 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         skip_legacy_length_head=False,
         load_audio_encoder=True,
         audio_hidden_size=None,
+        modernbert_local_attention=None,
+        audio_downsample_factor=1,
+        audio_projector_type="linear",
         # === Streaming-specific fields ===
         num_ergodic_layers=6,
         ergodic_window_left=64,
@@ -108,6 +111,9 @@ class DiscreteDiffusionConfig(PretrainedConfig):
             skip_legacy_length_head: Whether to omit legacy ``length_trm`` and ``length_predictor`` modules.
             load_audio_encoder: Whether to load the audio encoder (set False for precomputed-only training).
             audio_hidden_size: Hidden dimension of precomputed audio embeddings when ``load_audio_encoder`` is False.
+            modernbert_local_attention: Optional ModernBERT total sliding-window attention span override.
+            audio_downsample_factor: Temporal audio downsampling factor (``1`` or ``2``).
+            audio_projector_type: Audio projector architecture (``"linear"`` or ``"conv_mlp"``).
             num_ergodic_layers: Number of ergodic layers in streaming backbone.
             ergodic_window_left: Left context window for ergodic attention.
             ergodic_window_right: Right context window for ergodic attention.
@@ -173,6 +179,21 @@ class DiscreteDiffusionConfig(PretrainedConfig):
         self.skip_legacy_length_head = skip_legacy_length_head
         self.load_audio_encoder = load_audio_encoder
         self.audio_hidden_size = audio_hidden_size
+        self.modernbert_local_attention = (
+            int(modernbert_local_attention)
+            if modernbert_local_attention is not None
+            else None
+        )
+        self.audio_downsample_factor = int(audio_downsample_factor)
+        self.audio_projector_type = str(audio_projector_type)
+        if self.audio_downsample_factor not in (1, 2):
+            raise ValueError(
+                f"audio_downsample_factor must be 1 or 2, got {self.audio_downsample_factor}"
+            )
+        if self.audio_projector_type not in ("linear", "conv_mlp"):
+            raise ValueError(
+                f"audio_projector_type must be 'linear' or 'conv_mlp', got {self.audio_projector_type!r}"
+            )
 
         # Streaming fields
         self.num_ergodic_layers = num_ergodic_layers

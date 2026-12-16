@@ -999,6 +999,21 @@ def load_model_and_tokenizer(
         if not k.startswith("_")
         and k not in ("model_type", "transformers_version", "auto_map")
     }
+    try:
+        model_args_path = _resolve_file(repo_id, "model_args.json")
+        with open(model_args_path, encoding="utf-8") as f:
+            model_args_dict = json.load(f)
+        for key in (
+            "modernbert_local_attention",
+            "audio_downsample_factor",
+            "audio_projector_type",
+        ):
+            if key not in filtered_config and key in model_args_dict:
+                filtered_config[key] = model_args_dict[key]
+    except (FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+        _ = exc  # Legacy checkpoints without model_args.json use config.json defaults.
+    except Exception as exc:  # noqa: BLE001
+        print(f"[load_model_and_tokenizer] Warning reading model_args.json: {exc}")
     # Raw-audio evaluation always requires the audio encoder module to be loaded.
     if not filtered_config.get("load_audio_encoder", True):
         filtered_config["load_audio_encoder"] = True

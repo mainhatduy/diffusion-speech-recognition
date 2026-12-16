@@ -3,6 +3,7 @@
 from typing import ClassVar
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 from transformers import (
@@ -228,6 +229,177 @@ def topk_masking(scores, cutoff_len, stochastic=False, temp=1.0):
     return masking
 
 
+def masked_avg_pool_2x(
+    raw_audio_embeds: torch.Tensor,
+    audio_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Downsample audio embeddings 2x along time via masked pair average pooling.
+
+    Right-pads odd-length sequences by one zero frame (mask 0) before pairing.
+
+    Args:
+        raw_audio_embeds: Audio embeddings of shape ``(B, T, D)``.
+        audio_mask: Optional valid-frame mask of shape ``(B, T)``.
+
+    Returns:
+        Tuple of ``(pooled_embeds, pooled_mask)`` with shapes
+        ``(B, ceil(T / 2), D)`` and ``(B, ceil(T / 2))`` (boolean).
+    """
+    bsz, seq_len, dim = raw_audio_embeds.shape
+    if audio_mask is None:
+        mask = torch.ones(
+            bsz, seq_len, dtype=torch.bool, device=raw_audio_embeds.device
+        )
+    else:
+        mask = audio_mask.bool()
+    if seq_len % 2 == 1:
+        raw_audio_embeds = F.pad(raw_audio_embeds, (0, 0, 0, 1))
+        mask = F.pad(mask, (0, 1), value=False)
+        seq_len += 1
+    paired_x = raw_audio_embeds.view(bsz, seq_len // 2, 2, dim)
+    paired_m = mask.view(bsz, seq_len // 2, 2)
+    m_float = paired_m.to(dtype=raw_audio_embeds.dtype).unsqueeze(-1)
+    denom = (
+        paired_m.sum(dim=2, keepdim=True).clamp(min=1).to(dtype=raw_audio_embeds.dtype)
+    )
+    m_down = paired_m.any(dim=2)
+    x_avg = (paired_x * m_float).sum(dim=2) / denom
+    x_avg = x_avg * m_down.to(dtype=raw_audio_embeds.dtype).unsqueeze(-1)
+    return x_avg, m_down
+
+
+class AudioDownsampleBridge(nn.Module):
+    """Identity-preserving 2x temporal audio bridge (50 Hz -> 25 Hz).
+
+    Combines masked 2x average pooling with a zero-initialized residual strided
+    Conv1d branch in audio space and a zero-initialized residual bottleneck MLP
+    in hidden space after ``audio_projector``.
+    """
+
+    def __init__(
+        self, audio_hidden_size: int, hidden_size: int, dropout: float = 0.1
+    ) -> None:
+        """Initialize the 2x audio downsample bridge.
+
+        Args:
+            audio_hidden_size: Dimension ``D`` of raw audio encoder frames.
+            hidden_size: Dimension ``H`` of the text diffusion backbone.
+            dropout: Dropout probability inside the hidden-space residual MLP.
+        """
+        super().__init__()
+        self.conv = nn.Conv1d(
+            audio_hidden_size,
+            audio_hidden_size,
+            kernel_size=3,
+            stride=2,
+            padding=1,
+        )
+        self.conv_norm = nn.LayerNorm(audio_hidden_size)
+        self.conv_act = nn.GELU()
+        self.conv_proj = nn.Linear(audio_hidden_size, audio_hidden_size)
+        nn.init.zeros_(self.conv_proj.weight)
+        nn.init.zeros_(self.conv_proj.bias)
+
+        self.mlp_norm = nn.LayerNorm(hidden_size)
+        self.mlp_fc1 = nn.Linear(hidden_size, 2 * hidden_size)
+        self.mlp_act = nn.GELU()
+        self.mlp_drop = nn.Dropout(dropout)
+        self.mlp_fc2 = nn.Linear(2 * hidden_size, hidden_size)
+        nn.init.zeros_(self.mlp_fc2.weight)
+        nn.init.zeros_(self.mlp_fc2.bias)
+
+    def forward(
+        self,
+        raw_audio_embeds: torch.Tensor,
+        audio_projector: nn.Linear,
+        audio_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Downsample ``raw_audio_embeds`` 2x and project into ``hidden_size``.
+
+        Args:
+            raw_audio_embeds: Raw 50 Hz audio embeddings ``(B, T, D)``.
+            audio_projector: Pretrained or trainable ``Linear(D, H)`` projector.
+            audio_mask: Optional valid-frame mask ``(B, T)``.
+
+        Returns:
+            Tuple of ``(projected_embeds, downsampled_mask)`` with shapes
+            ``(B, ceil(T / 2), H)`` and ``(B, ceil(T / 2))`` (boolean).
+        """
+        bsz, seq_len, _ = raw_audio_embeds.shape
+        if audio_mask is None:
+            mask = torch.ones(
+                bsz, seq_len, dtype=torch.bool, device=raw_audio_embeds.device
+            )
+        else:
+            mask = audio_mask.bool()
+        if seq_len % 2 == 1:
+            raw_audio_embeds = F.pad(raw_audio_embeds, (0, 0, 0, 1))
+            mask = F.pad(mask, (0, 1), value=False)
+            seq_len += 1
+
+        x_masked = raw_audio_embeds * mask.to(dtype=raw_audio_embeds.dtype).unsqueeze(
+            -1
+        )
+        x_avg, m_down = masked_avg_pool_2x(x_masked, mask)
+        m_down_f = m_down.to(dtype=raw_audio_embeds.dtype).unsqueeze(-1)
+
+        conv_out = self.conv(x_masked.transpose(1, 2)).transpose(1, 2)
+        delta_conv = self.conv_proj(self.conv_act(self.conv_norm(conv_out)))
+        x_down = (x_avg + delta_conv) * m_down_f
+
+        proj = audio_projector(x_down)
+        delta_mlp = self.mlp_fc2(
+            self.mlp_drop(self.mlp_act(self.mlp_fc1(self.mlp_norm(proj))))
+        )
+        out = (proj + delta_mlp) * m_down_f.to(dtype=proj.dtype)
+        return out, m_down
+
+
+def project_audio_embeds_with_bridge(
+    model: nn.Module,
+    raw_audio_embeds: torch.Tensor,
+    audio_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project raw audio embeddings through ``audio_projector`` and optional 2x bridge.
+
+    Args:
+        model: Model exposing ``audio_projector`` and optional ``audio_bridge``.
+        raw_audio_embeds: Raw audio encoder frames ``(B, T, D)``.
+        audio_mask: Optional frame mask ``(B, T)``.
+
+    Returns:
+        Tuple of ``(audio_embeds, audio_attn_mask)`` where ``audio_attn_mask`` has
+        integer dtype ``torch.int`` matching prefix attention conventions.
+    """
+    proj_dtype = model.audio_projector.weight.dtype
+    if raw_audio_embeds.dtype != proj_dtype:
+        raw_audio_embeds = raw_audio_embeds.to(dtype=proj_dtype)
+
+    if audio_mask is None:
+        audio_attn = torch.ones(
+            raw_audio_embeds.size(0),
+            raw_audio_embeds.size(1),
+            dtype=torch.int,
+            device=raw_audio_embeds.device,
+        )
+    else:
+        audio_attn = audio_mask.to(device=raw_audio_embeds.device, dtype=torch.int)
+
+    cfg_obj = getattr(model, "args", None) or getattr(model, "config", None)
+    downsample = int(getattr(cfg_obj, "audio_downsample_factor", 1) or 1)
+    bridge = getattr(model, "audio_bridge", None)
+
+    if downsample == 2 and bridge is not None:
+        audio_embeds, m_down = bridge(
+            raw_audio_embeds, model.audio_projector, audio_mask=audio_attn
+        )
+        return audio_embeds, m_down.to(dtype=torch.int)
+    if downsample == 2:
+        x_avg, m_down = masked_avg_pool_2x(raw_audio_embeds, audio_attn)
+        return model.audio_projector(x_avg), m_down.to(dtype=torch.int)
+    return model.audio_projector(raw_audio_embeds), audio_attn
+
+
 class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
     """Discrete diffusion model for speech recognition and translation."""
 
@@ -268,6 +440,13 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             raise ValueError("backbone_config must be provided in config")
 
         self.backbone_adapter = create_backbone_adapter(self.model)
+        local_attn = getattr(config, "modernbert_local_attention", None)
+        if local_attn is not None:
+            if hasattr(self.backbone_adapter, "set_local_attention"):
+                self.backbone_adapter.set_local_attention(int(local_attn))
+            self.config.local_attention = int(local_attn)
+            if isinstance(getattr(self.config, "backbone_config", None), dict):
+                self.config.backbone_config["local_attention"] = int(local_attn)
         self.backbone_adapter.tie_weights()
         self.all_tied_weights_keys = self.get_expanded_tied_weights_keys(
             all_submodels=True
@@ -383,6 +562,14 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 self.audio_encoder = None
 
             self.audio_projector = nn.Linear(audio_hidden_size, self.config.hidden_size)
+            downsample_factor = int(getattr(config, "audio_downsample_factor", 1) or 1)
+            projector_type = str(getattr(config, "audio_projector_type", "linear"))
+            if downsample_factor == 2 and projector_type == "conv_mlp":
+                self.audio_bridge = AudioDownsampleBridge(
+                    audio_hidden_size, self.config.hidden_size
+                )
+            else:
+                self.audio_bridge = None
 
             audio_fusion_strategy = getattr(config, "audio_fusion_strategy", "prefix")
             use_mod_emb = getattr(config, "use_modality_embedding", None)
@@ -395,6 +582,7 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             else:
                 self.modality_embedding = None
         else:
+            self.audio_bridge = None
             self.modality_embedding = None
 
         # Length predictor (optional, as in original code)
@@ -456,6 +644,16 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
     def configure_length_training(self, length_training_stage: bool = False) -> None:
         """Freeze generator parameters when training only ``syllable_length_predictor``."""
         apply_length_training_mode(self, length_training_stage)
+
+    def project_audio_embeds(
+        self,
+        raw_audio_embeds: torch.Tensor,
+        audio_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project raw audio frames into generator space via ``audio_projector`` and optional bridge."""
+        return project_audio_embeds_with_bridge(
+            self, raw_audio_embeds, audio_mask=audio_mask
+        )
 
     def encode_audio_for_length(
         self,
@@ -923,24 +1121,10 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
 
         # Resolve audio features
         if self.has_audio_encoder and precomputed_audio_embeds is not None:
-            # Fast path: use pre-computed encoder output, only apply trainable projector
-            proj_dtype = self.audio_projector.weight.dtype
-            if precomputed_audio_embeds.dtype != proj_dtype:
-                precomputed_audio_embeds = precomputed_audio_embeds.to(dtype=proj_dtype)
-            audio_embeds = self.audio_projector(
-                precomputed_audio_embeds
-            )  # (B, T_audio, hidden_size)
+            audio_embeds, audio_attn = self.project_audio_embeds(
+                precomputed_audio_embeds, audio_mask=precomputed_audio_mask
+            )
             T_audio = audio_embeds.size(1)
-
-            if precomputed_audio_mask is not None:
-                audio_attn = precomputed_audio_mask.int()
-            else:
-                audio_attn = torch.ones(
-                    audio_embeds.size(0),
-                    T_audio,
-                    dtype=torch.int,
-                    device=audio_embeds.device,
-                )
         elif self.has_audio_encoder and audio_features is not None:
             if self.audio_encoder is None:
                 raise RuntimeError(
@@ -952,30 +1136,30 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 audio_outputs = self.audio_encoder(
                     audio_features, attention_mask=audio_attention_mask
                 )
-                audio_embeds = audio_outputs.last_hidden_state  # (B, T_audio, D_audio)
-            audio_embeds = self.audio_projector(
-                audio_embeds
-            )  # (B, T_audio, hidden_size)
-            T_audio = audio_embeds.size(1)
+                raw_audio_embeds = (
+                    audio_outputs.last_hidden_state
+                )  # (B, T_raw, D_audio)
 
-            # Create audio attention mask
+            # Create raw audio attention mask before any 2x downsampling
             if audio_attention_mask is not None:
                 if (
                     hasattr(audio_outputs, "attention_mask")
                     and audio_outputs.attention_mask is not None
                 ):
-                    audio_attn = audio_outputs.attention_mask.int()
+                    raw_audio_attn = audio_outputs.attention_mask.int()
                 else:
-                    audio_attn = self.audio_encoder._get_feature_vector_attention_mask(
-                        T_audio, audio_attention_mask
-                    ).int()
+                    raw_audio_attn = (
+                        self.audio_encoder._get_feature_vector_attention_mask(
+                            raw_audio_embeds.size(1), audio_attention_mask
+                        ).int()
+                    )
             else:
-                audio_attn = torch.ones(
-                    audio_embeds.size(0),
-                    T_audio,
-                    dtype=torch.int,
-                    device=audio_embeds.device,
-                )
+                raw_audio_attn = None
+
+            audio_embeds, audio_attn = self.project_audio_embeds(
+                raw_audio_embeds, audio_mask=raw_audio_attn
+            )
+            T_audio = audio_embeds.size(1)
 
         if audio_fusion_strategy == "deep_cross_attn":
             # For Deep Fusion, do not concatenate audio embeds to embeddings.

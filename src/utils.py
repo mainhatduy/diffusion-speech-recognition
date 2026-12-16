@@ -110,7 +110,42 @@ def load_ckpt(model, ckpt_path, do_train=False):
         incompatible = model.load_state_dict(state_dict, strict=False)
         if hasattr(model, "backbone_adapter") and model.backbone_adapter is not None:
             model.backbone_adapter.tie_weights()
+        missing = list(incompatible.missing_keys)
+        unexpected = list(incompatible.unexpected_keys)
         logger.info(incompatible)
+        print(
+            f"[load_ckpt] Loaded '{ckpt_path}' (strict=False): "
+            f"missing_keys={len(missing)}, unexpected_keys={len(unexpected)}",
+            flush=True,
+        )
+        if missing:
+            print(f"[load_ckpt] missing_keys sample: {missing[:20]}", flush=True)
+        if unexpected:
+            print(f"[load_ckpt] unexpected_keys sample: {unexpected[:20]}", flush=True)
+
+        has_core_weights = any(k.startswith("model.") for k in state_dict)
+        if has_core_weights:
+            tied_keys = set()
+            if (
+                hasattr(model, "backbone_adapter")
+                and model.backbone_adapter is not None
+            ):
+                tied_keys = {
+                    f"model.{k}" for k in model.backbone_adapter.tied_weights_keys
+                }
+            core_missing = [
+                k
+                for k in missing
+                if k not in tied_keys
+                and (
+                    k.startswith(("model.", "audio_projector."))
+                    or k == "modality_embedding"
+                )
+            ]
+            if core_missing:
+                raise RuntimeError(
+                    f"Checkpoint '{ckpt_path}' is missing core weights: {core_missing[:10]}"
+                )
 
     _apply_checkpoint_buffer_config(model, ckpt_path)
     return model  # , tokenizer

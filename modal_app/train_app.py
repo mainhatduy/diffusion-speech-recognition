@@ -2420,6 +2420,31 @@ def eval_checkpoint(
     }
 
 
+def select_best_sweep_entry(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Select the highest-scoring sweep entry by FLEURS BLEU-4 and chrF++.
+
+    Args:
+        entries: Non-empty list of sweep result dictionaries containing
+            ``summary`` metrics (``bleu-4``, ``bleu-4-raw``, ``chrf++``).
+
+    Returns:
+        The winning sweep entry dictionary.
+
+    Raises:
+        ValueError: If ``entries`` is empty.
+    """
+    if not entries:
+        raise ValueError("entries must be non-empty when selecting a sweep winner.")
+    return max(
+        entries,
+        key=lambda entry: (
+            float(entry.get("summary", {}).get("bleu-4", 0.0)),
+            float(entry.get("summary", {}).get("bleu-4-raw", 0.0)),
+            float(entry.get("summary", {}).get("chrf++", 0.0)),
+        ),
+    )
+
+
 @app.function(
     image=image,
     gpu="L40S",
@@ -2446,7 +2471,7 @@ def fleurs_decoding_sweep(
     compile_bs1_name: str = "",
     compile_mode: str = "default",
 ) -> dict[str, Any]:
-    """Run multiple decoding configurations in one warm L40S container."""
+    """Run multiple decoding configurations (and optional checkpoints) in one warm container."""
     _ensure_remote_sys_path()
     volume.reload()
     t_sweep_start = time.monotonic()
@@ -2467,8 +2492,9 @@ def fleurs_decoding_sweep(
         flush=True,
     )
 
+    active_repo_id = repo_id
     model, tokenizer, config, is_pruned = eval_mod.load_model_and_tokenizer(
-        repo_id, "cuda"
+        active_repo_id, "cuda"
     )
     fmt_label = "pruned/mmBERT" if is_pruned else "legacy/v1"
     audio_encoder_name = getattr(
@@ -2492,7 +2518,7 @@ def fleurs_decoding_sweep(
         _write_json_atomic(
             out_root / f"length_predictor_{split}.json",
             {
-                "repo_id": repo_id,
+                "repo_id": active_repo_id,
                 "split": split,
                 "dataset_stats": dataset_stats,
                 "length_predictor": length_stats,
@@ -2505,10 +2531,60 @@ def fleurs_decoding_sweep(
         )
 
     results_list: list[dict[str, Any]] = []
+    results_by_name: dict[str, dict[str, Any]] = {}
     backbone_compiled = False
+
+    def _switch_model(target_repo_id: str) -> None:
+        """Reload model weights only when ``target_repo_id`` differs from active."""
+        nonlocal \
+            active_repo_id, \
+            model, \
+            tokenizer, \
+            config, \
+            is_pruned, \
+            fmt_label, \
+            backbone_compiled
+        if target_repo_id == active_repo_id:
+            return
+        import gc
+
+        import torch
+
+        model = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        loaded = eval_mod.load_model_and_tokenizer(target_repo_id, "cuda")
+        model, tokenizer, config, is_pruned = loaded
+        fmt_label = "pruned/mmBERT" if is_pruned else "legacy/v1"
+        active_repo_id = target_repo_id
+        backbone_compiled = False
+        print(
+            f"[fleurs_decoding_sweep] Switched checkpoint to {target_repo_id}",
+            flush=True,
+        )
+
     for idx, cfg_item in enumerate(configs):
         cfg = dict(cfg_item)
         name = str(cfg.pop("name"))
+        use_best_from = cfg.pop("use_best_repo_from", None)
+        item_repo_id = cfg.pop("repo_id", None)
+        if use_best_from:
+            candidates = [
+                results_by_name[c_name]
+                for c_name in use_best_from
+                if c_name in results_by_name
+            ]
+            best_ckpt_entry = select_best_sweep_entry(candidates)
+            target_repo_id = str(best_ckpt_entry["config"]["repo_id"])
+            print(
+                f"[fleurs_decoding_sweep] {name}: resolved winner checkpoint "
+                f"{target_repo_id} from '{best_ckpt_entry['name']}'",
+                flush=True,
+            )
+        else:
+            target_repo_id = str(item_repo_id) if item_repo_id else repo_id
+
         compile_this = bool(cfg.pop("compile_inference", False))
         cfg_compile_mode = str(cfg.pop("compile_mode", compile_mode))
         run_path = out_root / f"{name}.json"
@@ -2521,11 +2597,15 @@ def fleurs_decoding_sweep(
         run_rows = rows[:run_limit] if run_limit > 0 else rows
         if skip_existing and run_path.is_file():
             existing = json.loads(run_path.read_text(encoding="utf-8"))
-            if existing.get("config", {}).get("num_samples") == len(run_rows):
+            existing_cfg = existing.get("config", {})
+            if (
+                existing_cfg.get("num_samples") == len(run_rows)
+                and existing_cfg.get("repo_id") == target_repo_id
+            ):
                 entry = {
                     "name": name,
                     "output_json": str(run_path),
-                    "config": existing.get("config", {}),
+                    "config": existing_cfg,
                     "summary": existing.get("summary", {}).get("english", {}),
                     "duration_buckets": existing.get("duration_buckets", []),
                     "elapsed_seconds": existing.get("elapsed_seconds", 0.0),
@@ -2536,6 +2616,7 @@ def fleurs_decoding_sweep(
                     bs1_data = json.loads(bs1_path.read_text(encoding="utf-8"))
                     entry["bs1_latency"] = bs1_data.get("summary", {})
                 results_list.append(entry)
+                results_by_name[name] = entry
                 print(
                     f"[{idx + 1}/{len(configs)}] {name} (cached): "
                     f"B4={entry['summary'].get('bleu-4', 0.0):.2f} "
@@ -2543,6 +2624,8 @@ def fleurs_decoding_sweep(
                     flush=True,
                 )
                 continue
+
+        _switch_model(target_repo_id)
 
         if compile_this and not backbone_compiled:
             backbone_compiled = eval_mod.compile_model_backbone(
@@ -2580,7 +2663,7 @@ def fleurs_decoding_sweep(
         payload = {
             "name": name,
             "config": {
-                "repo_id": repo_id,
+                "repo_id": active_repo_id,
                 "dataset_id": dataset_id,
                 "split": split,
                 "batch_size": run_bs,
@@ -2660,6 +2743,7 @@ def fleurs_decoding_sweep(
             "cached": False,
         }
         results_list.append(entry)
+        results_by_name[name] = entry
         print(
             f"[{idx + 1}/{len(configs)}] {name}: "
             f"B4={summary['bleu-4']:.2f} (raw={summary['bleu-4-raw']:.2f}) "
@@ -2680,17 +2764,33 @@ def fleurs_decoding_sweep(
 
     compiled_bs1_summary = None
     if compile_bs1_name:
+        resolved_bs1_name = compile_bs1_name
+        if compile_bs1_name == "__best__" and results_list:
+            best_overall = select_best_sweep_entry(results_list)
+            resolved_bs1_name = str(best_overall["name"])
         target_cfg = next(
-            (dict(c) for c in configs if str(c.get("name")) == compile_bs1_name),
+            (dict(c) for c in configs if str(c.get("name")) == resolved_bs1_name),
             None,
         )
         if target_cfg is not None:
-            target_cfg.pop("name", None)
-            target_cfg.pop("compile_inference", None)
-            target_cfg.pop("compile_mode", None)
-            target_cfg.pop("batch_size", None)
-            target_cfg.pop("limit", None)
-            target_cfg.pop("warmup_batches", None)
+            resolved_entry = results_by_name.get(resolved_bs1_name, {})
+            target_repo_id = str(
+                resolved_entry.get("config", {}).get("repo_id")
+                or target_cfg.get("repo_id")
+                or repo_id
+            )
+            _switch_model(target_repo_id)
+            for meta_key in (
+                "name",
+                "repo_id",
+                "use_best_repo_from",
+                "compile_inference",
+                "compile_mode",
+                "batch_size",
+                "limit",
+                "warmup_batches",
+            ):
+                target_cfg.pop(meta_key, None)
             target_seed = int(target_cfg.pop("seed", seed))
             target_cfg["cache_audio_embeds"] = True
             if not backbone_compiled:
@@ -2718,7 +2818,8 @@ def fleurs_decoding_sweep(
             )
             c_bs1_elapsed = time.monotonic() - t_c_bs1
             compiled_bs1_summary = {
-                "config_name": compile_bs1_name,
+                "config_name": resolved_bs1_name,
+                "repo_id": active_repo_id,
                 "compile_mode": compile_mode,
                 "num_samples": len(bs1_rows),
                 "warmup_samples": int(bs1_warmup),
@@ -2730,15 +2831,15 @@ def fleurs_decoding_sweep(
                 "compiled": bool(backbone_compiled),
             }
             _write_json_atomic(
-                out_root / f"{compile_bs1_name}_compiled_bs1.json",
+                out_root / f"{resolved_bs1_name}_compiled_bs1.json",
                 {
-                    "name": f"{compile_bs1_name}_compiled_bs1",
+                    "name": f"{resolved_bs1_name}_compiled_bs1",
                     "summary": compiled_bs1_summary,
                     "times_sec": c_bs1_det["times"],
                 },
             )
             print(
-                f"[fleurs_decoding_sweep] Compiled bs=1 ({compile_bs1_name}, mode={compile_mode}): "
+                f"[fleurs_decoding_sweep] Compiled bs=1 ({resolved_bs1_name}, mode={compile_mode}): "
                 f"p50={compiled_bs1_summary['p50_ms']:.1f}ms p95={compiled_bs1_summary['p95_ms']:.1f}ms "
                 f"(elapsed={c_bs1_elapsed:.1f}s)",
                 flush=True,

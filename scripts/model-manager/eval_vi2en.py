@@ -41,7 +41,11 @@ if SCRIPTS_DIR not in sys.path:
 from eval_val import load_audio_from_bytes
 
 from model.configuration_dlm import DiscreteDiffusionConfig
-from model.modeling_dlm import DiscreteDiffusionModel, decoder_out_t
+from model.modeling_dlm import (
+    DiscreteDiffusionModel,
+    build_window_rep_exempt_ids,
+    decoder_out_t,
+)
 from model.pruned_tokenizer import VOCAB_MAP_FILENAME, PrunedTokenizer
 from model.syllable_length_predictor import (
     compute_canvas_length,
@@ -54,6 +58,12 @@ FLEURS_REPO_ID = "google/fleurs"
 FLEURS_PARQUET_REVISION = "refs/convert/parquet"
 ENGLISH_TASK_TOKEN = "<vi_en>"
 _ADJ_REPEAT_TOKEN_RE = re.compile(r"\w+(?:['\u2019]\w+)*|[,;:!?]")
+DURATION_BUCKETS: tuple[tuple[str, float, float], ...] = (
+    ("<8s", 0.0, 8.0),
+    ("8-12s", 8.0, 12.0),
+    ("12-16s", 12.0, 16.0),
+    (">16s", 16.0, float("inf")),
+)
 
 
 def set_seed(seed: int) -> None:
@@ -382,6 +392,215 @@ def compute_metrics(
         }
     )
     return metrics
+
+
+def compute_moonshine_num_frames(num_samples: int) -> int:
+    """Compute MoonshineStreamingEncoder output frames (50 Hz) for a 16 kHz waveform.
+
+    Matches ``_prepare_audio_batch`` (80-sample padding multiple) and
+    ``MoonshineStreamingPreTrainedModel._get_feat_extract_output_lengths``.
+
+    Args:
+        num_samples: Raw waveform sample count at 16 kHz.
+
+    Returns:
+        Number of encoder output frames (0 when ``num_samples <= 0``).
+    """
+    if num_samples <= 0:
+        return 0
+    padded_samples = ((int(num_samples) + 79) // 80) * 80
+    frames = padded_samples // 80
+    frames = (frames - 1) // 2 + 1
+    frames = (frames - 1) // 2 + 1
+    return int(frames)
+
+
+def compute_duration_bucket_metrics(
+    hyps: list[str],
+    refs: list[str],
+    audio_durations: list[float],
+    *,
+    moonshine_frames: list[int] | None = None,
+    pred_lengths: list[int] | None = None,
+    ref_lengths: list[int] | None = None,
+    cut_flags: list[bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Compute evaluation metrics partitioned by standard audio duration buckets.
+
+    Args:
+        hyps: Decoded hypothesis strings.
+        refs: Ground-truth reference strings.
+        audio_durations: Per-sample audio durations in seconds.
+        moonshine_frames: Optional per-sample Moonshine encoder frame counts.
+        pred_lengths: Optional per-sample predicted token lengths.
+        ref_lengths: Optional per-sample reference token lengths.
+        cut_flags: Optional per-sample canvas truncation booleans.
+
+    Returns:
+        Ordered list of bucket summary dictionaries for ``<8s``, ``8-12s``,
+        ``12-16s``, and ``>16s``.
+    """
+    bucket_rows: list[dict[str, Any]] = []
+    for label, lo_sec, hi_sec in DURATION_BUCKETS:
+        indices = [
+            idx
+            for idx, dur in enumerate(audio_durations)
+            if lo_sec <= float(dur) < hi_sec
+        ]
+        if not indices:
+            bucket_rows.append(
+                {
+                    "bucket": label,
+                    "count": 0,
+                    "mean_duration_sec": 0.0,
+                    "mean_moonshine_frames": 0.0,
+                    "bleu-4": 0.0,
+                    "bleu-4-raw": 0.0,
+                    "chrf++": 0.0,
+                    "chrf++-raw": 0.0,
+                    "repeat_1gram_adj_rate": 0.0,
+                    "repeat_2gram_rate": 0.0,
+                    "repeat_3gram_rate": 0.0,
+                    "mean_pred_length": 0.0,
+                    "mean_ref_length": 0.0,
+                    "length_ratio": 0.0,
+                    "cut_rate": 0.0,
+                }
+            )
+            continue
+
+        b_hyps = [hyps[i] for i in indices]
+        b_refs = [refs[i] for i in indices]
+        b_durs = [float(audio_durations[i]) for i in indices]
+        b_frames = (
+            [int(moonshine_frames[i]) for i in indices]
+            if moonshine_frames is not None
+            else [compute_moonshine_num_frames(round(d * 16000)) for d in b_durs]
+        )
+        b_pred = (
+            [pred_lengths[i] for i in indices] if pred_lengths is not None else None
+        )
+        b_ref = [ref_lengths[i] for i in indices] if ref_lengths is not None else None
+        b_cut = [cut_flags[i] for i in indices] if cut_flags is not None else None
+        b_metrics = compute_metrics(
+            b_hyps,
+            b_refs,
+            pred_lengths=b_pred,
+            ref_lengths=b_ref,
+            cut_flags=b_cut,
+        )
+        bucket_rows.append(
+            {
+                "bucket": label,
+                "count": len(indices),
+                "mean_duration_sec": float(np.mean(b_durs)),
+                "mean_moonshine_frames": float(np.mean(b_frames)),
+                **b_metrics,
+            }
+        )
+    return bucket_rows
+
+
+def split_audio_at_pauses(
+    waveform: np.ndarray,
+    *,
+    sample_rate: int = 16000,
+    chunk_max_sec: float = 0.0,
+    chunk_min_sec: float = 2.5,
+) -> list[np.ndarray]:
+    """Split a long waveform into chunks at lowest-energy pause frames.
+
+    When ``chunk_max_sec <= 0`` or the clip fits inside ``chunk_max_sec``, the
+    input waveform is returned untouched in a single-element list.
+
+    Args:
+        waveform: 1D float32 audio waveform array.
+        sample_rate: Audio sample rate in Hz (default 16000).
+        chunk_max_sec: Maximum chunk duration in seconds (``<= 0`` disables splitting).
+        chunk_min_sec: Minimum target chunk duration in seconds.
+
+    Returns:
+        List of 1D waveform slices covering the original audio without gaps.
+    """
+    arr = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    if chunk_max_sec <= 0.0 or arr.size == 0:
+        return [arr]
+
+    max_samples = max(2, round(float(chunk_max_sec) * sample_rate))
+    if arr.size <= max_samples:
+        return [arr]
+
+    min_samples = max(1, round(max(0.0, float(chunk_min_sec)) * sample_rate))
+    if min_samples >= max_samples:
+        min_samples = max(1, max_samples // 2)
+
+    hop = max(1, round(0.02 * sample_rate))  # 20 ms hop
+    win = max(hop, round(0.04 * sample_rate))  # 40 ms window
+    n_frames = max(1, 1 + max(0, arr.size - win) // hop)
+    sq = np.square(arr, dtype=np.float64)
+    cumsum = np.concatenate(([0.0], np.cumsum(sq)))
+    starts = np.arange(n_frames) * hop
+    ends = np.minimum(arr.size, starts + win)
+    lengths = np.maximum(1, ends - starts)
+    rms = np.sqrt(np.maximum(0.0, (cumsum[ends] - cumsum[starts]) / lengths))
+    # Smooth over 5 frames (~100 ms) so isolated zero-crossings do not mimic pauses.
+    if rms.size >= 5:
+        kernel = np.ones(5, dtype=np.float64) / 5.0
+        rms = np.convolve(rms, kernel, mode="same")
+    frame_centers = (starts + ends) // 2
+
+    chunks: list[np.ndarray] = []
+    pos = 0
+    total = arr.size
+    while total - pos > max_samples:
+        lo = pos + min_samples
+        hi = min(pos + max_samples, total - min_samples)
+        if lo > hi:
+            split_idx = pos + (total - pos) // 2
+        else:
+            mask = (frame_centers >= lo) & (frame_centers <= hi)
+            cand_indices = np.nonzero(mask)[0]
+            if cand_indices.size == 0:
+                split_idx = int(min(hi, max(lo, pos + int(0.75 * max_samples))))
+            else:
+                cand_rms = rms[cand_indices]
+                min_rms = float(np.min(cand_rms))
+                # Break ties (e.g. digital silence) near 0.75 * chunk_max_sec.
+                tie_tol = min_rms + 1e-9
+                best_mask = cand_rms <= tie_tol
+                best_centers = frame_centers[cand_indices[best_mask]]
+                target_center = pos + int(0.75 * max_samples)
+                best_pos = int(np.argmin(np.abs(best_centers - target_center)))
+                split_idx = int(best_centers[best_pos])
+            split_idx = max(pos + 1, min(split_idx, total - 1))
+        chunks.append(arr[pos:split_idx])
+        pos = split_idx
+
+    if pos < total:
+        chunks.append(arr[pos:])
+    return chunks
+
+
+def compile_model_backbone(
+    model: DiscreteDiffusionModel, *, compile_mode: str = "default"
+) -> bool:
+    """Compile the diffusion backbone with ``torch.compile`` for inference latency.
+
+    Args:
+        model: Loaded ``DiscreteDiffusionModel`` instance.
+        compile_mode: ``torch.compile`` mode (e.g., ``"default"`` or ``"reduce-overhead"``).
+
+    Returns:
+        True when compilation was applied, False if the model exposes no backbone.
+    """
+    adapter = getattr(model, "backbone_adapter", None)
+    if adapter is not None and hasattr(adapter, "compile_backbone"):
+        adapter.compile_backbone(mode=compile_mode, dynamic=True)
+        return True
+    if hasattr(model, "model") and model.model is not None:
+        model.model = torch.compile(model.model, mode=compile_mode, dynamic=True)
+        return True
+    return False
 
 
 def _extract_fleurs_text(row: dict[str, Any]) -> str:
@@ -1207,15 +1426,19 @@ def evaluate_syllable_length_on_rows(
     true_syl_list: list[int] = []
     pred_en_list: list[int] = []
     true_en_list: list[int] = []
+    durations_list: list[float] = []
+    frames_list: list[int] = []
 
     with torch.no_grad():
         for start in range(0, len(rows), batch_size):
             batch_rows = rows[start : min(start + batch_size, len(rows))]
-            valid_rows, _, audio_values, audio_attention_mask = _prepare_audio_batch(
-                batch_rows=batch_rows,
-                feature_extractor=feature_extractor,
-                device=device,
-                batch_start=start,
+            valid_rows, batch_durations, audio_values, audio_attention_mask = (
+                _prepare_audio_batch(
+                    batch_rows=batch_rows,
+                    feature_extractor=feature_extractor,
+                    device=device,
+                    batch_start=start,
+                )
             )
             if not valid_rows or audio_values is None:
                 continue
@@ -1230,6 +1453,8 @@ def evaluate_syllable_length_on_rows(
             )
             pred_syl_list.extend(outputs["pred_syllable_count"].detach().cpu().tolist())
             pred_en_list.extend(outputs["pred_en_len"].detach().cpu().tolist())
+            durations_list.extend(batch_durations)
+            frames_list.extend(audio_mask.sum(dim=-1).detach().cpu().tolist())
             for r in valid_rows:
                 true_en_list.append(
                     len(
@@ -1296,7 +1521,298 @@ def evaluate_syllable_length_on_rows(
                 "syl_acc_pm2": float(np.mean(syl_err <= 2)),
             }
         )
+
+    duration_buckets: list[dict[str, Any]] = []
+    has_syl = len(true_syl_list) == len(pred_syl_list)
+    for label, lo_sec, hi_sec in DURATION_BUCKETS:
+        b_idx = [
+            idx
+            for idx, dur in enumerate(durations_list)
+            if lo_sec <= float(dur) < hi_sec
+        ]
+        if not b_idx:
+            duration_buckets.append(
+                {
+                    "bucket": label,
+                    "count": 0,
+                    "mean_duration_sec": 0.0,
+                    "mean_moonshine_frames": 0.0,
+                    "en_mae": 0.0,
+                    "mean_pred_en_len": 0.0,
+                    "mean_true_en_len": 0.0,
+                    "raw_coverage": 0.0,
+                    "calibrated_coverage": 0.0,
+                    "calibrated_mean_wasted_slots": 0.0,
+                    **({"syl_mae": 0.0} if has_syl else {}),
+                }
+            )
+            continue
+        b_pred = pred_en_arr[b_idx]
+        b_true = true_en_arr[b_idx]
+        b_req = b_true + 1
+        b_raw_canvas = np.array(
+            [
+                compute_canvas_length(
+                    int(p),
+                    infer_buffer_ratio=0.0,
+                    infer_buffer_min=1,
+                    max_target_len=max_tgt,
+                )
+                for p in b_pred
+            ],
+            dtype=np.int64,
+        )
+        b_cal_canvas = np.array(
+            [
+                compute_canvas_length(
+                    int(p),
+                    infer_buffer_ratio=ratio,
+                    infer_buffer_min=buf_min,
+                    max_target_len=max_tgt,
+                )
+                for p in b_pred
+            ],
+            dtype=np.int64,
+        )
+        b_entry: dict[str, Any] = {
+            "bucket": label,
+            "count": len(b_idx),
+            "mean_duration_sec": float(np.mean([durations_list[i] for i in b_idx])),
+            "mean_moonshine_frames": float(np.mean([frames_list[i] for i in b_idx])),
+            "en_mae": float(np.mean(np.abs(b_pred - b_true))),
+            "mean_pred_en_len": float(np.mean(b_pred)),
+            "mean_true_en_len": float(np.mean(b_true)),
+            "raw_coverage": float(np.mean(b_raw_canvas >= b_req)),
+            "calibrated_coverage": float(np.mean(b_cal_canvas >= b_req)),
+            "calibrated_mean_wasted_slots": float(np.mean(b_cal_canvas - b_req)),
+        }
+        if has_syl:
+            b_syl_err = np.abs(
+                np.asarray([pred_syl_list[i] for i in b_idx], dtype=np.int64)
+                - np.asarray([true_syl_list[i] for i in b_idx], dtype=np.int64)
+            )
+            b_entry["syl_mae"] = float(np.mean(b_syl_err))
+        duration_buckets.append(b_entry)
+    result["duration_buckets"] = duration_buckets
     return result
+
+
+def _extract_waveform(raw_audio: Any) -> np.ndarray:
+    """Decode raw dataset audio dict into a 16 kHz float32 mono waveform."""
+    if isinstance(raw_audio, dict) and raw_audio.get("bytes") is not None:
+        return load_audio_from_bytes(raw_audio["bytes"], target_sr=16000)
+    if isinstance(raw_audio, dict) and raw_audio.get("array") is not None:
+        return np.asarray(raw_audio["array"], dtype=np.float32)
+    raise ValueError("Unsupported audio format in dataset row.")
+
+
+def _decode_audio_batch(
+    *,
+    model: DiscreteDiffusionModel,
+    tokenizer: Any,
+    valid_rows: list[dict[str, Any]],
+    batch_durations: list[float],
+    audio_values: torch.Tensor,
+    audio_attention_mask: torch.Tensor,
+    prefix: list[int],
+    length_mode: str,
+    length_beam: int,
+    max_length: int,
+    device: str,
+    iterations: int,
+    strategy: str,
+    temperature: float,
+    argmax_decoding: bool | None,
+    dedup_adjacent: bool,
+    dedup_prob_gap: float,
+    adjacent_rep_penalty: float,
+    ngram_rep_penalty: float,
+    ngram_size: int,
+    window_rep_penalty: float,
+    rep_window_size: int,
+    window_rep_exempt_ids: set[int] | None,
+    polish_steps: int,
+    polish_ratio: float,
+    mbr: int,
+    mbr_mode: str,
+    infer_buffer_ratio: float | None,
+    infer_buffer_min: int | None,
+    cache_audio_embeds: bool,
+    extra_denoise_kwargs: dict[str, Any],
+) -> tuple[list[str], list[int], list[bool], list[int], list[int], float]:
+    """Encode audio and run iterative diffusion decoding for one prepared batch."""
+    bos_id = tokenizer.bos_token_id
+    eos_id = tokenizer.eos_token_id
+    mask_id = tokenizer.mask_token_id
+    pad_id = tokenizer.pad_token_id
+
+    use_cached_audio = (
+        cache_audio_embeds
+        and getattr(model, "audio_encoder", None) is not None
+        and getattr(model, "has_audio_encoder", False)
+    )
+
+    _sync_device(device)
+    start_time = time.perf_counter()
+
+    precomp_embeds = None
+    precomp_mask = None
+    if use_cached_audio:
+        with torch.no_grad():
+            audio_outputs = model.audio_encoder(
+                audio_values, attention_mask=audio_attention_mask
+            )
+            precomp_embeds = audio_outputs.last_hidden_state
+            if (
+                hasattr(audio_outputs, "attention_mask")
+                and audio_outputs.attention_mask is not None
+            ):
+                precomp_mask = audio_outputs.attention_mask.int()
+            elif audio_attention_mask is not None:
+                precomp_mask = model.audio_encoder._get_feature_vector_attention_mask(
+                    precomp_embeds.size(1), audio_attention_mask
+                ).int()
+            else:
+                precomp_mask = torch.ones(
+                    precomp_embeds.size(0),
+                    precomp_embeds.size(1),
+                    dtype=torch.int,
+                    device=precomp_embeds.device,
+                )
+
+    canvas, partial_mask, active_lengths, batch_ref_lens = _build_canvases(
+        model=model,
+        tokenizer=tokenizer,
+        batch_rows=valid_rows,
+        batch_durations=batch_durations,
+        prefix=prefix,
+        length_mode=length_mode,
+        length_beam=length_beam,
+        max_length=max_length,
+        device=device,
+        audio_features=None if use_cached_audio else audio_values,
+        audio_attention_mask=None if use_cached_audio else audio_attention_mask,
+        precomputed_audio_embeds=precomp_embeds,
+        precomputed_audio_mask=precomp_mask,
+        mbr=mbr,
+        infer_buffer_ratio=infer_buffer_ratio,
+        infer_buffer_min=infer_buffer_min,
+    )
+
+    beam_factor = (
+        length_beam if (length_mode == "predicted" and length_beam > 1) else 1
+    ) * max(1, int(mbr))
+    if beam_factor > 1:
+        if use_cached_audio and precomp_embeds is not None:
+            precomp_embeds = precomp_embeds.repeat_interleave(beam_factor, dim=0)
+            if precomp_mask is not None:
+                precomp_mask = precomp_mask.repeat_interleave(beam_factor, dim=0)
+        else:
+            audio_values = audio_values.repeat_interleave(beam_factor, dim=0)
+            if audio_attention_mask is not None:
+                audio_attention_mask = audio_attention_mask.repeat_interleave(
+                    beam_factor, dim=0
+                )
+
+    non_fixed_sym_masks = (
+        canvas.ne(pad_id) & canvas.ne(bos_id) & canvas.ne(eos_id) & ~partial_mask
+    )
+    output_scores = torch.zeros_like(canvas, dtype=torch.float32)
+    output_mask = canvas.eq(mask_id)
+
+    if not use_cached_audio:
+        _sync_device(device)
+        start_time = time.perf_counter()
+
+    decoder_out = decoder_out_t(
+        output_tokens=canvas.clone(),
+        output_scores=output_scores,
+        output_masks=output_mask,
+        non_fixed_sym_masks=non_fixed_sym_masks,
+        attn=None,
+        step=0,
+        max_step=iterations,
+        history=None,
+    )
+    audio_kw = (
+        {
+            "precomputed_audio_embeds": precomp_embeds,
+            "precomputed_audio_mask": precomp_mask,
+        }
+        if use_cached_audio
+        else {
+            "audio_features": audio_values,
+            "audio_attention_mask": audio_attention_mask,
+        }
+    )
+    with torch.no_grad():
+        for _ in range(iterations):
+            decoder_out = model.denoise_step(
+                decoder_out,
+                partial_mask,
+                temperature=temperature,
+                strategy=strategy,
+                **audio_kw,
+                **extra_denoise_kwargs,
+            )
+        if polish_steps > 0 and getattr(model, "remask_head", None) is None:
+            polish_extra = (
+                {
+                    "window_rep_penalty": window_rep_penalty,
+                    "rep_window_size": rep_window_size,
+                    "window_rep_exempt_ids": window_rep_exempt_ids,
+                }
+                if window_rep_penalty > 1.0
+                else {}
+            )
+            decoder_out = model.polish_decode_state(
+                decoder_out,
+                partial_mask,
+                polish_steps=polish_steps,
+                polish_ratio=polish_ratio,
+                temperature=temperature,
+                argmax_decoding=argmax_decoding,
+                dedup_adjacent=dedup_adjacent,
+                dedup_prob_gap=dedup_prob_gap,
+                adjacent_rep_penalty=adjacent_rep_penalty,
+                ngram_rep_penalty=ngram_rep_penalty,
+                ngram_size=ngram_size,
+                **polish_extra,
+                **audio_kw,
+            )
+
+    _sync_device(device)
+    elapsed_time = time.perf_counter() - start_time
+
+    pred_texts: list[str] = []
+    gen_lens: list[int] = []
+    cuts: list[bool] = []
+    picked_refs: list[int] = []
+    for i in range(len(valid_rows)):
+        if beam_factor > 1:
+            pick = _select_candidate_index(
+                decoder_out=decoder_out,
+                partial_mask=partial_mask,
+                active_lengths=active_lengths,
+                base=i * beam_factor,
+                beam_factor=beam_factor,
+                tokenizer=tokenizer,
+                mbr_mode=mbr_mode,
+            )
+        else:
+            pick = i
+        pred_text, gen_len, is_cut = _finalize_output(
+            decoder_out.output_tokens[pick],
+            partial_mask[pick],
+            active_lengths[pick],
+            tokenizer,
+        )
+        pred_texts.append(pred_text)
+        gen_lens.append(gen_len)
+        cuts.append(is_cut)
+        picked_refs.append(batch_ref_lens[pick])
+
+    return pred_texts, gen_lens, cuts, picked_refs, elapsed_time
 
 
 def run_evaluation(
@@ -1324,6 +1840,8 @@ def run_evaluation(
     adjacent_rep_penalty: float = 1.0,
     ngram_rep_penalty: float = 1.0,
     ngram_size: int = 2,
+    window_rep_penalty: float = 1.0,
+    rep_window_size: int = 8,
     polish_steps: int = 0,
     polish_ratio: float = 0.15,
     mbr: int = 1,
@@ -1331,6 +1849,8 @@ def run_evaluation(
     infer_buffer_ratio: float | None = None,
     infer_buffer_min: int | None = None,
     cache_audio_embeds: bool = False,
+    chunk_max_sec: float = 0.0,
+    chunk_min_sec: float = 2.5,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     """Run batched English vi-to-en evaluation over dataset rows.
 
@@ -1361,6 +1881,9 @@ def run_evaluation(
         adjacent_rep_penalty: Logit repetition penalty against immediate neighbors.
         ngram_rep_penalty: Logit repetition penalty against repeated n-grams.
         ngram_size: N-gram order for ``ngram_rep_penalty``.
+        window_rep_penalty: Logit repetition penalty (>1.0) against repeated
+            non-stopword content tokens within ``rep_window_size`` positions.
+        rep_window_size: Half-window radius (tokens) for ``window_rep_penalty``.
         polish_steps: Post-unmasking low-confidence refinement rounds.
         polish_ratio: Fraction of active tokens re-masked per polish round.
         mbr: Minimum Bayes Risk sample multiplicity per length beam.
@@ -1369,14 +1892,13 @@ def run_evaluation(
         infer_buffer_min: Optional override for syllable length buffer minimum.
         cache_audio_embeds: Encode audio once per batch and reuse embeddings across
             diffusion steps (faster multi-step decoding with identical logits).
+        chunk_max_sec: Optional max chunk duration in seconds for pause-based
+            long-audio splitting (``<= 0`` disables chunking).
+        chunk_min_sec: Minimum target chunk duration in seconds when chunking.
 
     Returns:
         Tuple of ``(summary_metrics, details_dict)``.
     """
-    bos_id = tokenizer.bos_token_id
-    eos_id = tokenizer.eos_token_id
-    mask_id = tokenizer.mask_token_id
-    pad_id = tokenizer.pad_token_id
     prefix = resolve_prefix_tokens(model, tokenizer)
 
     extra_denoise_kwargs: dict[str, Any] = {}
@@ -1397,6 +1919,13 @@ def run_evaluation(
         extra_denoise_kwargs["ngram_rep_penalty"] = ngram_rep_penalty
         extra_denoise_kwargs["ngram_size"] = ngram_size
 
+    window_rep_exempt_ids: set[int] | None = None
+    if window_rep_penalty > 1.0:
+        window_rep_exempt_ids = build_window_rep_exempt_ids(tokenizer)
+        extra_denoise_kwargs["window_rep_penalty"] = window_rep_penalty
+        extra_denoise_kwargs["rep_window_size"] = rep_window_size
+        extra_denoise_kwargs["window_rep_exempt_ids"] = window_rep_exempt_ids
+
     refs: list[str] = []
     hyps: list[str] = []
     times: list[float] = []
@@ -1404,6 +1933,8 @@ def run_evaluation(
     ref_lengths: list[int] = []
     cut_flags: list[bool] = []
     audio_durations: list[float] = []
+    moonshine_frames: list[int] = []
+    num_chunks_list: list[int] = []
 
     timed_times: list[float] = []
     timed_audio_durations: list[float] = []
@@ -1420,183 +1951,170 @@ def run_evaluation(
         else enumerate(batch_starts)
     )
 
+    decode_common_kwargs = {
+        "model": model,
+        "tokenizer": tokenizer,
+        "prefix": prefix,
+        "length_mode": length_mode,
+        "length_beam": length_beam,
+        "max_length": max_length,
+        "device": device,
+        "iterations": iterations,
+        "strategy": strategy,
+        "temperature": temperature,
+        "argmax_decoding": argmax_decoding,
+        "dedup_adjacent": dedup_adjacent,
+        "dedup_prob_gap": dedup_prob_gap,
+        "adjacent_rep_penalty": adjacent_rep_penalty,
+        "ngram_rep_penalty": ngram_rep_penalty,
+        "ngram_size": ngram_size,
+        "window_rep_penalty": window_rep_penalty,
+        "rep_window_size": rep_window_size,
+        "window_rep_exempt_ids": window_rep_exempt_ids,
+        "polish_steps": polish_steps,
+        "polish_ratio": polish_ratio,
+        "mbr": mbr,
+        "mbr_mode": mbr_mode,
+        "infer_buffer_ratio": infer_buffer_ratio,
+        "infer_buffer_min": infer_buffer_min,
+        "cache_audio_embeds": cache_audio_embeds,
+        "extra_denoise_kwargs": extra_denoise_kwargs,
+    }
+
     for b_idx, batch_start in iterator:
         batch_rows = rows[batch_start : min(batch_start + batch_size, total_samples)]
-        valid_rows, batch_durations, audio_values, audio_attention_mask = (
-            _prepare_audio_batch(
-                batch_rows=batch_rows,
+        is_timed = b_idx >= effective_warmup
+
+        if chunk_max_sec <= 0.0:
+            valid_rows, batch_durations, audio_values, audio_attention_mask = (
+                _prepare_audio_batch(
+                    batch_rows=batch_rows,
+                    feature_extractor=feature_extractor,
+                    device=device,
+                    batch_start=batch_start,
+                )
+            )
+            if not valid_rows or audio_values is None:
+                continue
+
+            batch_frames = [
+                compute_moonshine_num_frames(round(dur * 16000))
+                for dur in batch_durations
+            ]
+            pred_texts, gen_lens, cuts, picked_refs, elapsed_time = _decode_audio_batch(
+                valid_rows=valid_rows,
+                batch_durations=batch_durations,
+                audio_values=audio_values,
+                audio_attention_mask=audio_attention_mask,
+                **decode_common_kwargs,
+            )
+            per_sample_time = elapsed_time / len(valid_rows)
+            for i, row in enumerate(valid_rows):
+                refs.append(row["english"].strip())
+                hyps.append(pred_texts[i])
+                times.append(per_sample_time)
+                pred_lengths.append(gen_lens[i])
+                ref_lengths.append(picked_refs[i])
+                cut_flags.append(cuts[i])
+                audio_durations.append(batch_durations[i])
+                moonshine_frames.append(batch_frames[i])
+                num_chunks_list.append(1)
+                if is_timed:
+                    timed_times.append(per_sample_time)
+                    timed_audio_durations.append(batch_durations[i])
+                    timed_tokens += gen_lens[i]
+            continue
+
+        # Opt-in pause/energy chunking path for long audio.
+        valid_parent_rows: list[dict[str, Any]] = []
+        parent_durations: list[float] = []
+        parent_frames: list[int] = []
+        chunk_rows: list[dict[str, Any]] = []
+        chunk_parents: list[int] = []
+
+        for row in batch_rows:
+            try:
+                waveform = _extract_waveform(row["audio"])
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"\nFailed to load audio near index {batch_start}: {exc}. Skipping."
+                )
+                continue
+            p_idx = len(valid_parent_rows)
+            valid_parent_rows.append(row)
+            parent_durations.append(len(waveform) / 16000.0)
+            parent_frames.append(compute_moonshine_num_frames(len(waveform)))
+            chunks = split_audio_at_pauses(
+                waveform,
+                sample_rate=16000,
+                chunk_max_sec=chunk_max_sec,
+                chunk_min_sec=chunk_min_sec,
+            )
+            for chunk_arr in chunks:
+                chunk_rows.append(
+                    {"audio": {"array": chunk_arr}, "english": row["english"]}
+                )
+                chunk_parents.append(p_idx)
+
+        if not valid_parent_rows or not chunk_rows:
+            continue
+
+        sub_bs = len(chunk_rows) if batch_size == 1 else max(1, batch_size)
+        per_parent_texts: list[list[str]] = [[] for _ in valid_parent_rows]
+        per_parent_lens: list[int] = [0] * len(valid_parent_rows)
+        per_parent_cuts: list[bool] = [False] * len(valid_parent_rows)
+        per_parent_refs: list[int] = [
+            len(tokenizer.encode(r["english"].strip(), add_special_tokens=False))
+            for r in valid_parent_rows
+        ]
+        per_parent_chunks: list[int] = [0] * len(valid_parent_rows)
+        total_batch_elapsed = 0.0
+
+        for sub_start in range(0, len(chunk_rows), sub_bs):
+            sub_end = min(sub_start + sub_bs, len(chunk_rows))
+            sub_rows = chunk_rows[sub_start:sub_end]
+            sub_parents = chunk_parents[sub_start:sub_end]
+            valid_c_rows, c_durs, c_vals, c_mask = _prepare_audio_batch(
+                batch_rows=sub_rows,
                 feature_extractor=feature_extractor,
                 device=device,
                 batch_start=batch_start,
             )
-        )
-        if not valid_rows or audio_values is None:
-            continue
-
-        audio_durations.extend(batch_durations)
-
-        use_cached_audio = (
-            cache_audio_embeds
-            and getattr(model, "audio_encoder", None) is not None
-            and getattr(model, "has_audio_encoder", False)
-        )
-
-        _sync_device(device)
-        start_time = time.perf_counter()
-
-        precomp_embeds = None
-        precomp_mask = None
-        if use_cached_audio:
-            with torch.no_grad():
-                audio_outputs = model.audio_encoder(
-                    audio_values, attention_mask=audio_attention_mask
-                )
-                precomp_embeds = audio_outputs.last_hidden_state
-                if (
-                    hasattr(audio_outputs, "attention_mask")
-                    and audio_outputs.attention_mask is not None
-                ):
-                    precomp_mask = audio_outputs.attention_mask.int()
-                elif audio_attention_mask is not None:
-                    precomp_mask = (
-                        model.audio_encoder._get_feature_vector_attention_mask(
-                            precomp_embeds.size(1), audio_attention_mask
-                        ).int()
-                    )
-                else:
-                    precomp_mask = torch.ones(
-                        precomp_embeds.size(0),
-                        precomp_embeds.size(1),
-                        dtype=torch.int,
-                        device=precomp_embeds.device,
-                    )
-
-        canvas, partial_mask, active_lengths, batch_ref_lens = _build_canvases(
-            model=model,
-            tokenizer=tokenizer,
-            batch_rows=valid_rows,
-            batch_durations=batch_durations,
-            prefix=prefix,
-            length_mode=length_mode,
-            length_beam=length_beam,
-            max_length=max_length,
-            device=device,
-            audio_features=None if use_cached_audio else audio_values,
-            audio_attention_mask=None if use_cached_audio else audio_attention_mask,
-            precomputed_audio_embeds=precomp_embeds,
-            precomputed_audio_mask=precomp_mask,
-            mbr=mbr,
-            infer_buffer_ratio=infer_buffer_ratio,
-            infer_buffer_min=infer_buffer_min,
-        )
-
-        beam_factor = (
-            length_beam if (length_mode == "predicted" and length_beam > 1) else 1
-        ) * max(1, int(mbr))
-        if beam_factor > 1:
-            if use_cached_audio and precomp_embeds is not None:
-                precomp_embeds = precomp_embeds.repeat_interleave(beam_factor, dim=0)
-                if precomp_mask is not None:
-                    precomp_mask = precomp_mask.repeat_interleave(beam_factor, dim=0)
-            else:
-                audio_values = audio_values.repeat_interleave(beam_factor, dim=0)
-                if audio_attention_mask is not None:
-                    audio_attention_mask = audio_attention_mask.repeat_interleave(
-                        beam_factor, dim=0
-                    )
-
-        non_fixed_sym_masks = (
-            canvas.ne(pad_id) & canvas.ne(bos_id) & canvas.ne(eos_id) & ~partial_mask
-        )
-        output_scores = torch.zeros_like(canvas, dtype=torch.float32)
-        output_mask = canvas.eq(mask_id)
-
-        if not use_cached_audio:
-            _sync_device(device)
-            start_time = time.perf_counter()
-
-        decoder_out = decoder_out_t(
-            output_tokens=canvas.clone(),
-            output_scores=output_scores,
-            output_masks=output_mask,
-            non_fixed_sym_masks=non_fixed_sym_masks,
-            attn=None,
-            step=0,
-            max_step=iterations,
-            history=None,
-        )
-        audio_kw = (
-            {
-                "precomputed_audio_embeds": precomp_embeds,
-                "precomputed_audio_mask": precomp_mask,
-            }
-            if use_cached_audio
-            else {
-                "audio_features": audio_values,
-                "audio_attention_mask": audio_attention_mask,
-            }
-        )
-        with torch.no_grad():
-            for _ in range(iterations):
-                decoder_out = model.denoise_step(
-                    decoder_out,
-                    partial_mask,
-                    temperature=temperature,
-                    strategy=strategy,
-                    **audio_kw,
-                    **extra_denoise_kwargs,
-                )
-            if polish_steps > 0 and getattr(model, "remask_head", None) is None:
-                decoder_out = model.polish_decode_state(
-                    decoder_out,
-                    partial_mask,
-                    polish_steps=polish_steps,
-                    polish_ratio=polish_ratio,
-                    temperature=temperature,
-                    argmax_decoding=argmax_decoding,
-                    dedup_adjacent=dedup_adjacent,
-                    dedup_prob_gap=dedup_prob_gap,
-                    adjacent_rep_penalty=adjacent_rep_penalty,
-                    ngram_rep_penalty=ngram_rep_penalty,
-                    ngram_size=ngram_size,
-                    **audio_kw,
-                )
-
-        _sync_device(device)
-        elapsed_time = time.perf_counter() - start_time
-        per_sample_time = elapsed_time / len(valid_rows)
-
-        is_timed = b_idx >= effective_warmup
-        for i, row in enumerate(valid_rows):
-            if beam_factor > 1:
-                pick = _select_candidate_index(
-                    decoder_out=decoder_out,
-                    partial_mask=partial_mask,
-                    active_lengths=active_lengths,
-                    base=i * beam_factor,
-                    beam_factor=beam_factor,
-                    tokenizer=tokenizer,
-                    mbr_mode=mbr_mode,
-                )
-            else:
-                pick = i
-
-            pred_text, gen_len, is_cut = _finalize_output(
-                decoder_out.output_tokens[pick],
-                partial_mask[pick],
-                active_lengths[pick],
-                tokenizer,
+            if not valid_c_rows or c_vals is None:
+                continue
+            c_texts, c_lens, c_cuts, _, c_elapsed = _decode_audio_batch(
+                valid_rows=valid_c_rows,
+                batch_durations=c_durs,
+                audio_values=c_vals,
+                audio_attention_mask=c_mask,
+                **decode_common_kwargs,
             )
+            total_batch_elapsed += c_elapsed
+            for k, p_idx in enumerate(sub_parents):
+                per_parent_texts[p_idx].append(c_texts[k])
+                per_parent_lens[p_idx] += c_lens[k]
+                per_parent_cuts[p_idx] = per_parent_cuts[p_idx] or c_cuts[k]
+                per_parent_chunks[p_idx] += 1
+
+        per_sample_time = total_batch_elapsed / len(valid_parent_rows)
+        for p_idx, row in enumerate(valid_parent_rows):
+            joined = " ".join(
+                part.strip() for part in per_parent_texts[p_idx] if part.strip()
+            )
+            joined = " ".join(joined.split())
             refs.append(row["english"].strip())
-            hyps.append(pred_text)
+            hyps.append(joined)
             times.append(per_sample_time)
-            pred_lengths.append(gen_len)
-            ref_lengths.append(batch_ref_lens[pick])
-            cut_flags.append(is_cut)
+            pred_lengths.append(per_parent_lens[p_idx])
+            ref_lengths.append(per_parent_refs[p_idx])
+            cut_flags.append(per_parent_cuts[p_idx])
+            audio_durations.append(parent_durations[p_idx])
+            moonshine_frames.append(parent_frames[p_idx])
+            num_chunks_list.append(max(1, per_parent_chunks[p_idx]))
             if is_timed:
                 timed_times.append(per_sample_time)
-                timed_audio_durations.append(batch_durations[i])
-                timed_tokens += gen_len
+                timed_audio_durations.append(parent_durations[p_idx])
+                timed_tokens += per_parent_lens[p_idx]
 
     summary = compute_metrics(
         hyps,
@@ -1616,6 +2134,8 @@ def run_evaluation(
         "ref_lengths": ref_lengths,
         "cut_flags": cut_flags,
         "audio_durations": audio_durations,
+        "moonshine_frames": moonshine_frames,
+        "num_chunks": num_chunks_list,
     }
     return summary, details
 
@@ -1810,6 +2330,41 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Encode audio once per batch and reuse embeddings across denoising steps.",
     )
+    parser.add_argument(
+        "--chunk-max-sec",
+        type=float,
+        default=0.0,
+        help="Optional max chunk duration in seconds for pause-based splitting (0 disables).",
+    )
+    parser.add_argument(
+        "--chunk-min-sec",
+        type=float,
+        default=2.5,
+        help="Minimum target chunk duration in seconds when --chunk-max-sec > 0.",
+    )
+    parser.add_argument(
+        "--window-rep-penalty",
+        type=float,
+        default=1.0,
+        help="Multiplicative repetition penalty (>1.0) on non-stopword repeats in a local window.",
+    )
+    parser.add_argument(
+        "--rep-window-size",
+        type=int,
+        default=8,
+        help="Half-window radius (tokens) for --window-rep-penalty.",
+    )
+    parser.add_argument(
+        "--compile-inference",
+        action="store_true",
+        help="Compile diffusion backbone with torch.compile before inference.",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        type=str,
+        default="default",
+        help="torch.compile mode when --compile-inference is set.",
+    )
     return parser.parse_args()
 
 
@@ -1827,6 +2382,10 @@ def main() -> None:
     model, tokenizer, config, is_pruned = load_model_and_tokenizer(args.repo_id, device)
     fmt_label = "pruned/mmBERT" if is_pruned else "legacy/v1"
     print(f"Detected checkpoint format: {fmt_label}")
+
+    if args.compile_inference:
+        compiled = compile_model_backbone(model, compile_mode=args.compile_mode)
+        print(f"Backbone torch.compile (mode={args.compile_mode}): {compiled}")
 
     audio_encoder_name = getattr(config, "audio_encoder_name", "facebook/mms-300m")
     print(f"Loading feature extractor from {audio_encoder_name}...")
@@ -1863,6 +2422,8 @@ def main() -> None:
         dedup_prob_gap=args.dedup_prob_gap,
         adjacent_rep_penalty=args.adjacent_rep_penalty,
         ngram_rep_penalty=args.ngram_rep_penalty,
+        window_rep_penalty=args.window_rep_penalty,
+        rep_window_size=args.rep_window_size,
         polish_steps=args.polish_steps,
         polish_ratio=args.polish_ratio,
         mbr=args.mbr,
@@ -1870,6 +2431,17 @@ def main() -> None:
         infer_buffer_ratio=args.infer_buffer_ratio,
         infer_buffer_min=args.infer_buffer_min,
         cache_audio_embeds=args.cache_audio_embeds,
+        chunk_max_sec=args.chunk_max_sec,
+        chunk_min_sec=args.chunk_min_sec,
+    )
+    duration_buckets = compute_duration_bucket_metrics(
+        details["hyps"],
+        details["refs"],
+        details["audio_durations"],
+        moonshine_frames=details.get("moonshine_frames"),
+        pred_lengths=details["lengths"],
+        ref_lengths=details["ref_lengths"],
+        cut_flags=details["cut_flags"],
     )
     length_predictor_stats = evaluate_syllable_length_on_rows(
         model=model,
@@ -1910,6 +2482,14 @@ def main() -> None:
         f"(p50={summary['latency_p50_ms']:.1f}ms, p95={summary['latency_p95_ms']:.1f}ms) | "
         f"RTF={summary['rtf']:.3f} | {summary['tokens_per_sec']:.1f} tok/s"
     )
+    for b_row in duration_buckets:
+        if b_row["count"] > 0:
+            print(
+                f"  Bucket {b_row['bucket']:>6s} (n={b_row['count']:>3d}, "
+                f"frames={b_row['mean_moonshine_frames']:.0f}): "
+                f"B4={b_row['bleu-4']:.2f} chrF++={b_row['chrf++']:.2f} "
+                f"adj1={b_row['repeat_1gram_adj_rate']:.3f} len_ratio={b_row['length_ratio']:.3f}"
+            )
     print("=" * 60)
 
     output_data = {
@@ -1932,6 +2512,7 @@ def main() -> None:
         },
         "dataset_stats": dataset_stats,
         "length_predictor": length_predictor_stats,
+        "duration_buckets": duration_buckets,
         "summary": {"english": summary},
         "details": {"english": details},
     }

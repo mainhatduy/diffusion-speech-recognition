@@ -48,6 +48,7 @@ SMOKE_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/smoke"
 FULL_DATA_DIR = f"{VOLUME_MOUNT_PATH}/data/full"
 FLEURS_CACHE_DIR = f"{VOLUME_MOUNT_PATH}/data/fleurs_vi2en"
 FLEURS_EVAL_DIR = f"{VOLUME_MOUNT_PATH}/eval/fleurs_decoding"
+PHASE1_EVAL_DIR = f"{VOLUME_MOUNT_PATH}/eval/v2_phase1"
 REMOTE_APP_DIR = "/app"
 L40S_HOURLY_USD = 1.99
 H100_HOURLY_USD = 4.29
@@ -2424,6 +2425,8 @@ def fleurs_decoding_sweep(
     measure_bs1_latency: bool = False,
     bs1_limit: int = 50,
     bs1_warmup: int = 5,
+    compile_bs1_name: str = "",
+    compile_mode: str = "default",
 ) -> dict[str, Any]:
     """Run multiple decoding configurations in one warm L40S container."""
     _ensure_remote_sys_path()
@@ -2484,9 +2487,12 @@ def fleurs_decoding_sweep(
         )
 
     results_list: list[dict[str, Any]] = []
+    backbone_compiled = False
     for idx, cfg_item in enumerate(configs):
         cfg = dict(cfg_item)
         name = str(cfg.pop("name"))
+        compile_this = bool(cfg.pop("compile_inference", False))
+        cfg_compile_mode = str(cfg.pop("compile_mode", compile_mode))
         run_path = out_root / f"{name}.json"
         bs1_path = out_root / f"{name}_bs1.json"
 
@@ -2503,6 +2509,7 @@ def fleurs_decoding_sweep(
                     "output_json": str(run_path),
                     "config": existing.get("config", {}),
                     "summary": existing.get("summary", {}).get("english", {}),
+                    "duration_buckets": existing.get("duration_buckets", []),
                     "elapsed_seconds": existing.get("elapsed_seconds", 0.0),
                     "estimated_cost_usd": existing.get("estimated_cost_usd", 0.0),
                     "cached": True,
@@ -2519,6 +2526,15 @@ def fleurs_decoding_sweep(
                 )
                 continue
 
+        if compile_this and not backbone_compiled:
+            backbone_compiled = eval_mod.compile_model_backbone(
+                model, compile_mode=cfg_compile_mode
+            )
+            print(
+                f"[fleurs_decoding_sweep] Compiled backbone (mode={cfg_compile_mode}): {backbone_compiled}",
+                flush=True,
+            )
+
         t_run = time.monotonic()
         summary, details = eval_mod.run_evaluation(
             model=model,
@@ -2531,6 +2547,15 @@ def fleurs_decoding_sweep(
             show_progress=False,
             **cfg,
         )
+        duration_buckets = eval_mod.compute_duration_bucket_metrics(
+            details["hyps"],
+            details["refs"],
+            details["audio_durations"],
+            moonshine_frames=details.get("moonshine_frames"),
+            pred_lengths=details["lengths"],
+            ref_lengths=details["ref_lengths"],
+            cut_flags=details["cut_flags"],
+        )
         run_elapsed = time.monotonic() - t_run
         run_cost = (run_elapsed / 3600.0) * hourly_usd
 
@@ -2542,6 +2567,7 @@ def fleurs_decoding_sweep(
                 "split": split,
                 "batch_size": run_bs,
                 "warmup_batches": run_warmup,
+                "compile_inference": compile_this or backbone_compiled,
                 **cfg,
                 "resolved_device": "cuda",
                 "gpu": gpu_name,
@@ -2555,6 +2581,7 @@ def fleurs_decoding_sweep(
                 ),
                 "num_samples": len(details["refs"]),
             },
+            "duration_buckets": duration_buckets,
             "summary": {"english": summary},
             "details": {"english": details},
             "elapsed_seconds": round(run_elapsed, 2),
@@ -2590,6 +2617,7 @@ def fleurs_decoding_sweep(
                 "p95_ms": round(bs1_sum["latency_p95_ms"], 2),
                 "rtf": round(bs1_sum["rtf"], 4),
                 "elapsed_seconds": round(bs1_elapsed, 2),
+                "compiled": bool(compile_this or backbone_compiled),
             }
             _write_json_atomic(
                 bs1_path,
@@ -2607,6 +2635,7 @@ def fleurs_decoding_sweep(
             "output_json": str(run_path),
             "config": payload["config"],
             "summary": summary,
+            "duration_buckets": duration_buckets,
             "bs1_latency": bs1_summary,
             "elapsed_seconds": round(run_elapsed, 2),
             "estimated_cost_usd": round(run_cost, 4),
@@ -2631,6 +2660,72 @@ def fleurs_decoding_sweep(
             flush=True,
         )
 
+    compiled_bs1_summary = None
+    if compile_bs1_name:
+        target_cfg = next(
+            (dict(c) for c in configs if str(c.get("name")) == compile_bs1_name),
+            None,
+        )
+        if target_cfg is not None:
+            target_cfg.pop("name", None)
+            target_cfg.pop("compile_inference", None)
+            target_cfg.pop("compile_mode", None)
+            target_cfg.pop("batch_size", None)
+            target_cfg.pop("limit", None)
+            target_cfg.pop("warmup_batches", None)
+            target_seed = int(target_cfg.pop("seed", seed))
+            target_cfg["cache_audio_embeds"] = True
+            if not backbone_compiled:
+                backbone_compiled = eval_mod.compile_model_backbone(
+                    model, compile_mode=compile_mode
+                )
+                print(
+                    f"[fleurs_decoding_sweep] Compiled backbone for bs=1 benchmark "
+                    f"(mode={compile_mode}): {backbone_compiled}",
+                    flush=True,
+                )
+            bs1_rows = rows[: min(len(rows), int(bs1_limit))]
+            eval_mod.set_seed(target_seed)
+            t_c_bs1 = time.monotonic()
+            c_bs1_sum, c_bs1_det = eval_mod.run_evaluation(
+                model=model,
+                tokenizer=tokenizer,
+                feature_extractor=feature_extractor,
+                rows=bs1_rows,
+                device="cuda",
+                batch_size=1,
+                warmup_batches=int(bs1_warmup),
+                show_progress=False,
+                **target_cfg,
+            )
+            c_bs1_elapsed = time.monotonic() - t_c_bs1
+            compiled_bs1_summary = {
+                "config_name": compile_bs1_name,
+                "compile_mode": compile_mode,
+                "num_samples": len(bs1_rows),
+                "warmup_samples": int(bs1_warmup),
+                "avg_ms": round(c_bs1_sum["avg_time_per_sample_sec"] * 1000.0, 2),
+                "p50_ms": round(c_bs1_sum["latency_p50_ms"], 2),
+                "p95_ms": round(c_bs1_sum["latency_p95_ms"], 2),
+                "rtf": round(c_bs1_sum["rtf"], 4),
+                "elapsed_seconds": round(c_bs1_elapsed, 2),
+                "compiled": bool(backbone_compiled),
+            }
+            _write_json_atomic(
+                out_root / f"{compile_bs1_name}_compiled_bs1.json",
+                {
+                    "name": f"{compile_bs1_name}_compiled_bs1",
+                    "summary": compiled_bs1_summary,
+                    "times_sec": c_bs1_det["times"],
+                },
+            )
+            print(
+                f"[fleurs_decoding_sweep] Compiled bs=1 ({compile_bs1_name}, mode={compile_mode}): "
+                f"p50={compiled_bs1_summary['p50_ms']:.1f}ms p95={compiled_bs1_summary['p95_ms']:.1f}ms "
+                f"(elapsed={c_bs1_elapsed:.1f}s)",
+                flush=True,
+            )
+
     total_elapsed = time.monotonic() - t_sweep_start
     total_cost = (total_elapsed / 3600.0) * hourly_usd
     sweep_summary = {
@@ -2642,6 +2737,7 @@ def fleurs_decoding_sweep(
         "hourly_usd": hourly_usd,
         "dataset_stats": dataset_stats,
         "length_predictor": length_stats,
+        "compiled_bs1_latency": compiled_bs1_summary,
         "results": results_list,
         "total_elapsed_seconds": round(total_elapsed, 2),
         "total_estimated_cost_usd": round(total_cost, 4),
@@ -2654,6 +2750,409 @@ def fleurs_decoding_sweep(
         flush=True,
     )
     return sweep_summary
+
+
+def strip_envit5_prefix(text: str) -> str:
+    """Strip any leading ``en:`` language prefix emitted by ``VietAI/envit5-translation``."""
+    import re
+
+    return re.sub(r"^\s*en\s*:\s*", "", str(text or ""), flags=re.IGNORECASE).strip()
+
+
+def _transcribe_whisper_batch(
+    waveforms: list[Any],
+    *,
+    processor: Any,
+    whisper_model: Any,
+    device: str,
+    dtype: Any,
+    language: str = "vi",
+) -> list[str]:
+    """Run forced-language Whisper ASR on a batch of 16 kHz waveforms (supporting >30s clips)."""
+    import torch
+
+    max_short_samples = 30 * 16000
+    long_indices = [i for i, w in enumerate(waveforms) if len(w) > max_short_samples]
+    short_indices = [i for i, w in enumerate(waveforms) if len(w) <= max_short_samples]
+    outputs = [""] * len(waveforms)
+
+    with torch.no_grad():
+        if short_indices:
+            short_wavs = [waveforms[i] for i in short_indices]
+            inputs = processor(
+                short_wavs,
+                sampling_rate=16000,
+                return_tensors="pt",
+            )
+            input_features = inputs.input_features.to(device=device, dtype=dtype)
+            gen_ids = whisper_model.generate(
+                input_features,
+                language=language,
+                task="transcribe",
+                max_new_tokens=256,
+            )
+            texts = processor.batch_decode(gen_ids, skip_special_tokens=True)
+            for idx, txt in zip(short_indices, texts, strict=True):
+                outputs[idx] = txt.strip()
+
+        if long_indices:
+            long_wavs = [waveforms[i] for i in long_indices]
+            inputs = processor(
+                long_wavs,
+                sampling_rate=16000,
+                return_tensors="pt",
+                truncation=False,
+                padding="longest",
+                return_attention_mask=True,
+            )
+            gen_kwargs: dict[str, Any] = {
+                "input_features": inputs.input_features.to(device=device, dtype=dtype),
+                "language": language,
+                "task": "transcribe",
+                "return_timestamps": True,
+                "max_new_tokens": 400,
+            }
+            if hasattr(inputs, "attention_mask") and inputs.attention_mask is not None:
+                gen_kwargs["attention_mask"] = inputs.attention_mask.to(device=device)
+            gen_ids = whisper_model.generate(**gen_kwargs)
+            texts = processor.batch_decode(gen_ids, skip_special_tokens=True)
+            for idx, txt in zip(long_indices, texts, strict=True):
+                outputs[idx] = txt.strip()
+
+    return outputs
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    timeout=3600,
+    volumes={VOLUME_MOUNT_PATH: volume},
+    secrets=[hf_secret],
+)
+def eval_ref_baseline(
+    cache_dir: str = FLEURS_CACHE_DIR,
+    output_dir: str = PHASE1_EVAL_DIR,
+    splits: tuple[str, ...] = ("validation", "test"),
+    whisper_model_id: str = "openai/whisper-large-v3-turbo",
+    envit5_model_id: str = "VietAI/envit5-translation",
+    asr_batch_size: int = 16,
+    mt_batch_size: int = 32,
+    bs1_limit: int = 50,
+    bs1_warmup: int = 5,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Evaluate Whisper-large-v3-turbo (vi ASR) -> EnviT5 (vi->en MT) on FLEURS."""
+    _ensure_remote_sys_path()
+    volume.reload()
+    t_start = time.monotonic()
+
+    import jiwer
+    import numpy as np
+    import torch
+    from huggingface_hub import hf_hub_download
+    from transformers import (
+        AutoModelForSeq2SeqLM,
+        AutoTokenizer,
+        PreTrainedTokenizerFast,
+        WhisperForConditionalGeneration,
+        WhisperProcessor,
+    )
+
+    eval_mod = _load_script_module("scripts/model-manager/eval_vi2en.py", "eval_vi2en")
+    eval_mod.set_seed(seed)
+
+    gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
+    device = "cuda"
+    dtype = torch.bfloat16
+
+    print(
+        f"[eval_ref_baseline] Loading {whisper_model_id} + {envit5_model_id} on {gpu_name}...",
+        flush=True,
+    )
+    whisper_processor = WhisperProcessor.from_pretrained(whisper_model_id)
+    whisper_model = (
+        WhisperForConditionalGeneration.from_pretrained(
+            whisper_model_id, torch_dtype=dtype
+        )
+        .to(device)
+        .eval()
+    )
+    try:
+        mt_tokenizer = AutoTokenizer.from_pretrained(envit5_model_id)
+    except TypeError:
+        mt_tokenizer = PreTrainedTokenizerFast(
+            tokenizer_file=hf_hub_download(envit5_model_id, "tokenizer.json"),
+            eos_token="</s>",
+            unk_token="<unk>",
+            pad_token="<pad>",
+        )
+    mt_model = (
+        AutoModelForSeq2SeqLM.from_pretrained(envit5_model_id, torch_dtype=dtype)
+        .to(device)
+        .eval()
+    )
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    split_results: dict[str, Any] = {}
+    val_rows_cached: list[dict[str, Any]] = []
+
+    for split in splits:
+        rows, dataset_stats = eval_mod.load_eval_rows(
+            cache_dir, split, limit=-1, fleurs_cache_dir=cache_dir
+        )
+        if split == "validation":
+            val_rows_cached = rows
+
+        waveforms: list[np.ndarray] = []
+        durations: list[float] = []
+        moonshine_frames: list[int] = []
+        vi_refs: list[str] = []
+        en_refs: list[str] = []
+        sample_ids: list[int] = []
+        for r in rows:
+            wav = eval_mod._extract_waveform(r["audio"])
+            waveforms.append(wav)
+            durations.append(len(wav) / 16000.0)
+            moonshine_frames.append(eval_mod.compute_moonshine_num_frames(len(wav)))
+            vi_refs.append(str(r.get("vietnamese") or "").strip())
+            en_refs.append(str(r.get("english") or "").strip())
+            sample_ids.append(int(r.get("id", -1)))
+
+        # 1. Batched Whisper ASR
+        vi_hyps: list[str] = []
+        asr_timed_times: list[float] = []
+        asr_batch_starts = list(range(0, len(waveforms), asr_batch_size))
+        asr_warmup = 1 if len(asr_batch_starts) > 1 else 0
+        t_asr_total0 = time.monotonic()
+        for b_idx, start in enumerate(asr_batch_starts):
+            batch_wavs = waveforms[start : start + asr_batch_size]
+            eval_mod._sync_device(device)
+            t0 = time.perf_counter()
+            batch_vi = _transcribe_whisper_batch(
+                batch_wavs,
+                processor=whisper_processor,
+                whisper_model=whisper_model,
+                device=device,
+                dtype=dtype,
+                language="vi",
+            )
+            eval_mod._sync_device(device)
+            dt = time.perf_counter() - t0
+            vi_hyps.extend(batch_vi)
+            if b_idx >= asr_warmup:
+                per_item = dt / len(batch_wavs)
+                asr_timed_times.extend([per_item] * len(batch_wavs))
+        asr_elapsed = time.monotonic() - t_asr_total0
+
+        # 2. Batched EnviT5 translation
+        en_hyps: list[str] = []
+        en_pred_lens: list[int] = []
+        en_ref_lens: list[int] = [
+            len(mt_tokenizer.encode(ref, add_special_tokens=False)) for ref in en_refs
+        ]
+        mt_timed_times: list[float] = []
+        mt_timed_tokens = 0
+        mt_batch_starts = list(range(0, len(vi_hyps), mt_batch_size))
+        mt_warmup = 1 if len(mt_batch_starts) > 1 else 0
+        t_mt_total0 = time.monotonic()
+        for b_idx, start in enumerate(mt_batch_starts):
+            batch_src = [f"vi: {t}" for t in vi_hyps[start : start + mt_batch_size]]
+            eval_mod._sync_device(device)
+            t0 = time.perf_counter()
+            tok_in = mt_tokenizer(
+                batch_src,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=256,
+            ).to(device)
+            with torch.no_grad():
+                mt_ids = mt_model.generate(**tok_in, max_new_tokens=256)
+            decoded = mt_tokenizer.batch_decode(mt_ids, skip_special_tokens=True)
+            cleaned = [strip_envit5_prefix(x) for x in decoded]
+            eval_mod._sync_device(device)
+            dt = time.perf_counter() - t0
+            batch_lens = [
+                len(mt_tokenizer.encode(c, add_special_tokens=False)) for c in cleaned
+            ]
+            en_hyps.extend(cleaned)
+            en_pred_lens.extend(batch_lens)
+            if b_idx >= mt_warmup:
+                per_item = dt / len(batch_src)
+                mt_timed_times.extend([per_item] * len(batch_src))
+                mt_timed_tokens += sum(batch_lens)
+        mt_elapsed = time.monotonic() - t_mt_total0
+
+        # Combine post-warmup per-sample latencies on overlapping tail for batched tok/s.
+        # Compute end-to-end batched throughput using total timed time across ASR + MT.
+        timed_e2e_total_s = float(sum(asr_timed_times) + sum(mt_timed_times))
+        # Scale by fraction of timed tokens vs total tokens when warmup sizes differ.
+        total_tok = int(sum(en_pred_lens))
+        e2e_batched_time = asr_elapsed + mt_elapsed
+        batched_tok_s = (total_tok / e2e_batched_time) if e2e_batched_time > 0 else 0.0
+
+        norm_vi_refs = [eval_mod.normalize_text(v) for v in vi_refs]
+        norm_vi_hyps = [eval_mod.normalize_text(v) for v in vi_hyps]
+        vi_wer_norm = float(jiwer.wer(norm_vi_refs, norm_vi_hyps))
+        vi_wer_raw = float(jiwer.wer(vi_refs, vi_hyps))
+
+        summary = eval_mod.compute_metrics(
+            en_hyps,
+            en_refs,
+            pred_lengths=en_pred_lens,
+            ref_lengths=en_ref_lens,
+            cut_flags=[False] * len(en_hyps),
+        )
+        summary["tokens_per_sec"] = float(batched_tok_s)
+        summary["asr_elapsed_sec"] = round(asr_elapsed, 2)
+        summary["mt_elapsed_sec"] = round(mt_elapsed, 2)
+        summary["e2e_elapsed_sec"] = round(e2e_batched_time, 2)
+        summary["timed_e2e_post_warmup_sec"] = round(timed_e2e_total_s, 2)
+        summary["vi_asr_wer_norm"] = vi_wer_norm
+        summary["vi_asr_wer_raw"] = vi_wer_raw
+
+        duration_buckets = eval_mod.compute_duration_bucket_metrics(
+            en_hyps,
+            en_refs,
+            durations,
+            moonshine_frames=moonshine_frames,
+            pred_lengths=en_pred_lens,
+            ref_lengths=en_ref_lens,
+            cut_flags=[False] * len(en_hyps),
+        )
+
+        split_payload: dict[str, Any] = {
+            "split": split,
+            "num_samples": len(rows),
+            "whisper_model_id": whisper_model_id,
+            "envit5_model_id": envit5_model_id,
+            "dataset_stats": dataset_stats,
+            "summary": summary,
+            "duration_buckets": duration_buckets,
+            "details": {
+                "ids": sample_ids,
+                "audio_durations": durations,
+                "moonshine_frames": moonshine_frames,
+                "vi_refs": vi_refs,
+                "vi_hyps": vi_hyps,
+                "en_refs": en_refs,
+                "en_hyps": en_hyps,
+                "en_pred_lengths": en_pred_lens,
+                "en_ref_lengths": en_ref_lens,
+            },
+        }
+        if split == "validation":
+            split_payload["first_20_samples"] = [
+                {
+                    "index": idx + 1,
+                    "id": sample_ids[idx],
+                    "duration_sec": round(durations[idx], 2),
+                    "moonshine_frames": moonshine_frames[idx],
+                    "vietnamese_ref": vi_refs[idx],
+                    "vi_asr_hyp": vi_hyps[idx],
+                    "english_ref": en_refs[idx],
+                    "en_mt_hyp": en_hyps[idx],
+                }
+                for idx in range(min(20, len(rows)))
+            ]
+        _write_json_atomic(out_root / f"ref_baseline_{split}.json", split_payload)
+        split_results[split] = {
+            "num_samples": len(rows),
+            "summary": summary,
+            "duration_buckets": duration_buckets,
+            **(
+                {"first_20_samples": split_payload["first_20_samples"]}
+                if split == "validation"
+                else {}
+            ),
+        }
+        print(
+            f"[eval_ref_baseline] split={split} n={len(rows)}: "
+            f"B4={summary['bleu-4']:.2f} (raw={summary['bleu-4-raw']:.2f}) "
+            f"chrF++={summary['chrf++']:.2f} VI_WER(norm/raw)={vi_wer_norm:.3f}/{vi_wer_raw:.3f} "
+            f"tok/s={batched_tok_s:.1f} ({e2e_batched_time:.1f}s)",
+            flush=True,
+        )
+
+    # 3. Single-utterance (bs=1) warm 50-sample latency benchmark on validation
+    bs1_rows = val_rows_cached[: min(len(val_rows_cached), int(bs1_limit))]
+    bs1_total_times_ms: list[float] = []
+    bs1_asr_times_ms: list[float] = []
+    bs1_mt_times_ms: list[float] = []
+    bs1_durs: list[float] = []
+    for idx, r in enumerate(bs1_rows):
+        wav = eval_mod._extract_waveform(r["audio"])
+        dur = len(wav) / 16000.0
+        eval_mod._sync_device(device)
+        t0 = time.perf_counter()
+        vi_txt = _transcribe_whisper_batch(
+            [wav],
+            processor=whisper_processor,
+            whisper_model=whisper_model,
+            device=device,
+            dtype=dtype,
+            language="vi",
+        )[0]
+        eval_mod._sync_device(device)
+        t1 = time.perf_counter()
+        tok_in = mt_tokenizer(
+            [f"vi: {vi_txt}"],
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=256,
+        ).to(device)
+        with torch.no_grad():
+            mt_ids = mt_model.generate(**tok_in, max_new_tokens=256)
+        _ = strip_envit5_prefix(
+            mt_tokenizer.batch_decode(mt_ids, skip_special_tokens=True)[0]
+        )
+        eval_mod._sync_device(device)
+        t2 = time.perf_counter()
+        if idx >= int(bs1_warmup):
+            bs1_asr_times_ms.append((t1 - t0) * 1000.0)
+            bs1_mt_times_ms.append((t2 - t1) * 1000.0)
+            bs1_total_times_ms.append((t2 - t0) * 1000.0)
+            bs1_durs.append(dur)
+
+    bs1_latency = {
+        "num_samples": len(bs1_rows),
+        "warmup_samples": int(bs1_warmup),
+        "timed_samples": len(bs1_total_times_ms),
+        "total_avg_ms": round(float(np.mean(bs1_total_times_ms)), 2),
+        "total_p50_ms": round(float(np.percentile(bs1_total_times_ms, 50)), 2),
+        "total_p95_ms": round(float(np.percentile(bs1_total_times_ms, 95)), 2),
+        "asr_p50_ms": round(float(np.percentile(bs1_asr_times_ms, 50)), 2),
+        "asr_p95_ms": round(float(np.percentile(bs1_asr_times_ms, 95)), 2),
+        "mt_p50_ms": round(float(np.percentile(bs1_mt_times_ms, 50)), 2),
+        "mt_p95_ms": round(float(np.percentile(bs1_mt_times_ms, 95)), 2),
+        "rtf": round(
+            float((sum(bs1_total_times_ms) / 1000.0) / max(1e-6, sum(bs1_durs))),
+            4,
+        ),
+    }
+
+    total_elapsed = time.monotonic() - t_start
+    total_cost = (total_elapsed / 3600.0) * hourly_usd
+    summary_payload = {
+        "whisper_model_id": whisper_model_id,
+        "envit5_model_id": envit5_model_id,
+        "gpu": gpu_name,
+        "hourly_usd": hourly_usd,
+        "splits": split_results,
+        "bs1_latency": bs1_latency,
+        "elapsed_seconds": round(total_elapsed, 2),
+        "estimated_cost_usd": round(total_cost, 4),
+    }
+    _write_json_atomic(out_root / "ref_baseline_whisper_envit5.json", summary_payload)
+    volume.commit()
+    print(
+        f"[eval_ref_baseline] Done on {gpu_name} in {total_elapsed:.2f}s (${total_cost:.4f}) | "
+        f"bs1 p50={bs1_latency['total_p50_ms']:.1f}ms p95={bs1_latency['total_p95_ms']:.1f}ms",
+        flush=True,
+    )
+    return summary_payload
 
 
 def _load_raw_state_dict(ckpt_dir: str | Path) -> dict[str, Any]:
@@ -3428,10 +3927,13 @@ def main(
     decoding_kwargs_json: str = "",
     sweep_configs: str = "",
     sweep_name: str = "fleurs_val_sweep",
+    eval_output_dir: str = FLEURS_EVAL_DIR,
     skip_existing: bool = True,
     measure_bs1_latency: bool = False,
+    compile_bs1_name: str = "",
+    compile_mode: str = "default",
 ) -> None:
-    """Dispatch Modal actions (train, eval, stage-fleurs, fleurs-sweep, etc.)."""
+    """Dispatch Modal actions (train, eval, stage-fleurs, fleurs-sweep, eval-ref-baseline)."""
     modal_gpu, hourly_usd = resolve_gpu_spec(gpu)
     print(f"[main] action={action} gpu={modal_gpu} (${hourly_usd:.2f}/hr)", flush=True)
 
@@ -3546,9 +4048,22 @@ def main(
             limit=limit,
             batch_size=batch_size,
             cache_dir=fleurs_cache_dir,
+            output_dir=eval_output_dir,
             sweep_name=sweep_name,
             skip_existing=skip_existing,
             measure_bs1_latency=measure_bs1_latency,
+            compile_bs1_name=compile_bs1_name,
+            compile_mode=compile_mode,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+    elif action == "eval-ref-baseline":
+        out_dir = (
+            PHASE1_EVAL_DIR if eval_output_dir == FLEURS_EVAL_DIR else eval_output_dir
+        )
+        res = eval_ref_baseline.with_options(gpu=modal_gpu).remote(
+            cache_dir=fleurs_cache_dir,
+            output_dir=out_dir,
+            seed=42,
         )
         print(json.dumps(res, indent=2), flush=True)
     elif action == "eval":
@@ -3572,5 +4087,5 @@ def main(
         print(json.dumps(res, indent=2), flush=True)
     else:
         raise ValueError(
-            f"Unsupported action='{action}'. Expected benchmark, train, train-length, calibrate-length, stage-fleurs, fleurs-sweep, or eval."
+            f"Unsupported action='{action}'. Expected benchmark, train, train-length, calibrate-length, stage-fleurs, fleurs-sweep, eval-ref-baseline, or eval."
         )

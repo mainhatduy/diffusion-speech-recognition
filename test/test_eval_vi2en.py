@@ -28,8 +28,10 @@ from eval_vi2en import (
     compute_bleu_scores,
     compute_chrfpp,
     compute_cut_rate,
+    compute_duration_bucket_metrics,
     compute_length_stats,
     compute_metrics,
+    compute_moonshine_num_frames,
     compute_non_latin_rate,
     compute_repeat_rate,
     count_vi_syllables,
@@ -42,6 +44,7 @@ from eval_vi2en import (
     normalize_text,
     resolve_prefix_tokens,
     run_evaluation,
+    split_audio_at_pauses,
 )
 from make_vi2en_report import _load_run, build_report_markdown
 
@@ -1134,3 +1137,136 @@ def test_evaluate_syllable_length_on_rows():
     assert lp_stats["en_mae"] == pytest.approx(1.0)
     assert lp_stats["calibrated_coverage"] == pytest.approx(1.0)
     assert lp_stats["calibrated_mean_wasted_slots"] == pytest.approx(4.0)
+    assert "duration_buckets" in lp_stats
+    assert lp_stats["duration_buckets"][0]["bucket"] == "<8s"
+    assert lp_stats["duration_buckets"][0]["count"] == 2
+
+
+def test_duration_bucket_metrics_and_moonshine_frames():
+    """Verify Moonshine frame rate (50 Hz) and duration-bucket metric aggregation."""
+    # 16,000 samples (1.0s) -> 50 frames; 128,000 samples (8.0s) -> 400 frames.
+    assert compute_moonshine_num_frames(0) == 0
+    assert compute_moonshine_num_frames(16000) == 50
+    assert compute_moonshine_num_frames(128000) == 400
+
+    hyps = ["hello world", "the cat sat", "big house on hill", "far away sea"]
+    refs = ["hello world", "the cat sat", "big house on hill", "far away sea"]
+    durs = [5.0, 9.5, 13.0, 18.0]
+    buckets = compute_duration_bucket_metrics(
+        hyps,
+        refs,
+        durs,
+        pred_lengths=[2, 3, 4, 3],
+        ref_lengths=[2, 3, 4, 3],
+        cut_flags=[False, False, False, False],
+    )
+    assert [b["bucket"] for b in buckets] == ["<8s", "8-12s", "12-16s", ">16s"]
+    for b in buckets:
+        assert b["count"] == 1
+        assert b["bleu-1"] == pytest.approx(100.0, abs=1e-4)
+        assert b["chrf++"] == pytest.approx(100.0, abs=1e-4)
+        assert b["mean_moonshine_frames"] == pytest.approx(
+            compute_moonshine_num_frames(round(b["mean_duration_sec"] * 16000))
+        )
+
+
+def test_split_audio_at_pauses_boundaries_and_eval_joining():
+    """Verify pause chunking leaves short/empty audio untouched, splits at silence, and joins text."""
+    sr = 16000
+    # Empty and silent arrays remain safe.
+    empty = np.zeros(0, dtype=np.float32)
+    assert len(split_audio_at_pauses(empty, sample_rate=sr, chunk_max_sec=8.0)) == 1
+
+    silent_long = np.zeros(14 * sr, dtype=np.float32)
+    silent_chunks = split_audio_at_pauses(
+        silent_long, sample_rate=sr, chunk_max_sec=8.0, chunk_min_sec=2.5
+    )
+    assert len(silent_chunks) == 2
+    assert sum(len(c) for c in silent_chunks) == len(silent_long)
+    assert all(len(c) <= 8 * sr for c in silent_chunks)
+
+    # Short audio <= chunk_max_sec is untouched.
+    short_wav = np.ones(5 * sr, dtype=np.float32)
+    short_chunks = split_audio_at_pauses(
+        short_wav, sample_rate=sr, chunk_max_sec=8.0, chunk_min_sec=2.5
+    )
+    assert len(short_chunks) == 1
+    np.testing.assert_array_equal(short_chunks[0], short_wav)
+
+    # Long audio (12s) with an explicit silence pause centered at 6.0s splits inside [5.5s, 6.5s].
+    wav = np.ones(12 * sr, dtype=np.float32) * 0.5
+    wav[int(5.6 * sr) : int(6.4 * sr)] = 0.0
+    chunks = split_audio_at_pauses(
+        wav, sample_rate=sr, chunk_max_sec=8.0, chunk_min_sec=2.5
+    )
+    assert len(chunks) == 2
+    assert int(5.5 * sr) <= len(chunks[0]) <= int(6.5 * sr)
+    assert sum(len(c) for c in chunks) == len(wav)
+
+    # Verify run_evaluation with chunk_max_sec > 0 decodes chunks and joins outputs.
+    words = ["hello", "world"]
+    tok = _build_offline_pruned_tokenizer(words)
+    mb_cfg = ModernBertConfig(
+        vocab_size=len(tok),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        pad_token_id=tok.pad_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        mask_token_id=tok.mask_token_id,
+        unk_token_id=tok.unk_token_id,
+        cls_token_id=tok.bos_token_id,
+        sep_token_id=tok.eos_token_id,
+        tie_word_embeddings=True,
+        max_position_embeddings=128,
+        embedding_dropout=0.0,
+        attention_dropout=0.0,
+        mlp_dropout=0.0,
+    )
+    cfg = DiscreteDiffusionConfig(
+        backbone_config=mb_cfg.to_dict(),
+        dataset_type="vi2en_mmbert",
+        audio_encoder_name="UsefulSensors/moonshine-streaming-tiny",
+        pretrained_audio_encoder=False,
+        audio_fusion_strategy="prefix",
+        tokenizer_type="pruned",
+        use_modality_embedding=True,
+        use_train_buffer=True,
+        skip_legacy_length_head=True,
+        mask_token_id=tok.mask_token_id,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    with patch(
+        "transformers.MoonshineStreamingModel",
+        side_effect=lambda *a, **kw: _TinyMoonshineModel(),
+    ):
+        model = DiscreteDiffusionModel(cfg).eval()
+
+    hello_id = tok.convert_tokens_to_ids("hello")
+
+    def _const_logits(prev_tokens, *args, **kwargs):
+        out = torch.full((prev_tokens.size(0), prev_tokens.size(1), len(tok)), -10.0)
+        out[:, :, hello_id] = 5.0
+        return out
+
+    rows = [{"audio": {"array": wav}, "english": "hello hello"}]
+    with patch.object(model, "forward", side_effect=_const_logits):
+        _, details = run_evaluation(
+            model=model,
+            tokenizer=tok,
+            feature_extractor=_DummyFeatureExtractor(),
+            rows=rows,
+            device="cpu",
+            batch_size=1,
+            iterations=2,
+            length_mode="oracle",
+            show_progress=False,
+            chunk_max_sec=8.0,
+            chunk_min_sec=2.5,
+        )
+    assert details["num_chunks"] == [2]
+    assert len(details["hyps"][0].split()) >= 2

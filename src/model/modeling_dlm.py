@@ -66,6 +66,144 @@ SUPPORTED_DECODING_STRATEGIES: tuple[str, ...] = (
 )
 
 
+_WINDOW_REP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "because",
+        "been",
+        "being",
+        "between",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "during",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "here",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "just",
+        "may",
+        "me",
+        "might",
+        "more",
+        "must",
+        "my",
+        "no",
+        "not",
+        "of",
+        "on",
+        "only",
+        "or",
+        "our",
+        "out",
+        "over",
+        "she",
+        "should",
+        "so",
+        "some",
+        "such",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "up",
+        "very",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
+
+
+def build_window_rep_exempt_ids(tokenizer) -> set[int]:
+    """Collect special, punctuation-only, and stopword token IDs exempt from window penalty.
+
+    Args:
+        tokenizer: Tokenizer exposing ``get_vocab()``, ``decode()``, and special IDs.
+
+    Returns:
+        Set of token IDs that should not be penalized by windowed repetition guards.
+    """
+    exempt: set[int] = set()
+    if tokenizer is None:
+        return exempt
+
+    for sid in getattr(tokenizer, "all_special_ids", ()) or ():
+        if sid is not None and int(sid) >= 0:
+            exempt.add(int(sid))
+    for attr in (
+        "pad_token_id",
+        "bos_token_id",
+        "eos_token_id",
+        "mask_token_id",
+        "unk_token_id",
+    ):
+        val = getattr(tokenizer, attr, None)
+        if val is not None and int(val) >= 0:
+            exempt.add(int(val))
+
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    for tok_str, tok_id in vocab.items():
+        tid = int(tok_id)
+        if tid in exempt:
+            continue
+        piece = tok_str.lstrip("\u2581\u0120 ").strip()
+        if not piece and hasattr(tokenizer, "decode"):
+            piece = str(tokenizer.decode([tid], skip_special_tokens=True)).strip()
+        if not piece:
+            exempt.add(tid)
+            continue
+        if not any(ch.isalnum() for ch in piece):
+            exempt.add(tid)
+            continue
+        if piece.lower() in _WINDOW_REP_STOPWORDS:
+            exempt.add(tid)
+    return exempt
+
+
 def topk_masking(scores, cutoff_len, stochastic=False, temp=1.0):
     """Select top-k lowest score tokens for masking.
 
@@ -978,11 +1116,15 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         adjacent_rep_penalty: float = 1.0,
         ngram_rep_penalty: float = 1.0,
         ngram_size: int = 2,
+        window_rep_penalty: float = 1.0,
+        rep_window_size: int = 8,
+        window_rep_exempt_ids: set[int] | None = None,
     ) -> torch.Tensor:
-        """Apply soft adjacent and n-gram repetition penalties to decoding logits."""
+        """Apply soft adjacent, n-gram, and local-window repetition penalties to decoding logits."""
         adj_p = float(adjacent_rep_penalty)
         ngram_p = float(ngram_rep_penalty)
-        if adj_p <= 1.0 and ngram_p <= 1.0:
+        win_p = float(window_rep_penalty)
+        if adj_p <= 1.0 and ngram_p <= 1.0 and win_p <= 1.0:
             return logits
 
         penalized = logits.clone()
@@ -1061,6 +1203,50 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 penalized[b_t, p_t, t_t] = torch.where(
                     vals > 0, vals / ngram_p, vals * ngram_p
                 )
+
+        if win_p > 1.0 and int(rep_window_size) >= 1 and seq_len > 1:
+            win_radius = int(rep_window_size)
+            exempt = {self.mask_id, self.pad_id, self.bos_id, self.eos_id}
+            if window_rep_exempt_ids:
+                exempt.update(int(t) for t in window_rep_exempt_ids)
+            toks_cpu = output_tokens.tolist()
+            content_cpu = is_content.tolist()
+            editable_cpu = non_fixed_sym_masks.tolist()
+            win_b: list[int] = []
+            win_p_idx: list[int] = []
+            win_t: list[int] = []
+            win_scale: list[float] = []
+            for b in range(batch_size):
+                row_toks = toks_cpu[b]
+                row_content = content_cpu[b]
+                row_editable = editable_cpu[b]
+                for pos in range(seq_len):
+                    if not row_editable[pos]:
+                        continue
+                    lo = max(0, pos - win_radius)
+                    hi = min(seq_len, pos + win_radius + 1)
+                    counts: dict[int, int] = {}
+                    for j in range(lo, hi):
+                        if j == pos or not row_content[j]:
+                            continue
+                        tid = row_toks[j]
+                        if tid in exempt:
+                            continue
+                        counts[tid] = counts.get(tid, 0) + 1
+                    for tid, cnt in counts.items():
+                        win_b.append(b)
+                        win_p_idx.append(pos)
+                        win_t.append(tid)
+                        win_scale.append(win_p ** min(cnt, 4))
+            if win_b:
+                b_t = torch.tensor(win_b, dtype=torch.long, device=penalized.device)
+                p_t = torch.tensor(win_p_idx, dtype=torch.long, device=penalized.device)
+                t_t = torch.tensor(win_t, dtype=torch.long, device=penalized.device)
+                s_t = torch.tensor(
+                    win_scale, dtype=penalized.dtype, device=penalized.device
+                )
+                vals = penalized[b_t, p_t, t_t]
+                penalized[b_t, p_t, t_t] = torch.where(vals > 0, vals / s_t, vals * s_t)
 
         return penalized
 
@@ -1225,6 +1411,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         adjacent_rep_penalty: float = 1.0,
         ngram_rep_penalty: float = 1.0,
         ngram_size: int = 2,
+        window_rep_penalty: float = 1.0,
+        rep_window_size: int = 8,
+        window_rep_exempt_ids: set[int] | None = None,
     ):
         """Execute a single diffusion denoising step.
 
@@ -1256,6 +1445,11 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             ngram_rep_penalty: Multiplicative penalty (>1.0) applied to logits
                 that would repeat an already-unmasked n-gram.
             ngram_size: N-gram order for ``ngram_rep_penalty`` (default 2).
+            window_rep_penalty: Multiplicative penalty (>1.0) applied to logits
+                that repeat a non-stopword content token within ``rep_window_size``.
+            rep_window_size: Half-window radius (tokens) for ``window_rep_penalty``.
+            window_rep_exempt_ids: Optional set of token IDs (special, punctuation,
+                stopwords) exempt from ``window_rep_penalty``.
 
         Returns:
             Updated decoder state namedtuple.
@@ -1297,6 +1491,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
             adjacent_rep_penalty=adjacent_rep_penalty,
             ngram_rep_penalty=ngram_rep_penalty,
             ngram_size=ngram_size,
+            window_rep_penalty=window_rep_penalty,
+            rep_window_size=rep_window_size,
+            window_rep_exempt_ids=window_rep_exempt_ids,
         )
         scores = torch.log_softmax(logits, dim=-1)
         use_argmax, eff_temp = self._resolve_argmax_and_temperature(
@@ -1450,6 +1647,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         adjacent_rep_penalty: float = 1.0,
         ngram_rep_penalty: float = 1.0,
         ngram_size: int = 2,
+        window_rep_penalty: float = 1.0,
+        rep_window_size: int = 8,
+        window_rep_exempt_ids: set[int] | None = None,
         audio_features=None,
         audio_attention_mask=None,
         precomputed_audio_embeds=None,
@@ -1557,6 +1757,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 adjacent_rep_penalty=adjacent_rep_penalty,
                 ngram_rep_penalty=ngram_rep_penalty,
                 ngram_size=ngram_size,
+                window_rep_penalty=window_rep_penalty,
+                rep_window_size=rep_window_size,
+                window_rep_exempt_ids=window_rep_exempt_ids,
             )
             refill_scores = torch.log_softmax(refill_logits, dim=-1)
             if use_argmax:
@@ -1810,6 +2013,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
         adjacent_rep_penalty = float(kwargs.get("adjacent_rep_penalty", 1.0))
         ngram_rep_penalty = float(kwargs.get("ngram_rep_penalty", 1.0))
         ngram_size = int(kwargs.get("ngram_size", 2))
+        window_rep_penalty = float(kwargs.get("window_rep_penalty", 1.0))
+        rep_window_size = int(kwargs.get("rep_window_size", 8))
+        window_rep_exempt_ids = kwargs.get("window_rep_exempt_ids")
         polish_steps = int(kwargs.get("polish_steps", 0))
         polish_ratio = float(kwargs.get("polish_ratio", 0.15))
 
@@ -1832,6 +2038,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 adjacent_rep_penalty=adjacent_rep_penalty,
                 ngram_rep_penalty=ngram_rep_penalty,
                 ngram_size=ngram_size,
+                window_rep_penalty=window_rep_penalty,
+                rep_window_size=rep_window_size,
+                window_rep_exempt_ids=window_rep_exempt_ids,
             )
             if (
                 self.remask_head is not None
@@ -1853,6 +2062,9 @@ class DiscreteDiffusionModel(LearnedRemaskingMixin, PreTrainedModel):
                 adjacent_rep_penalty=adjacent_rep_penalty,
                 ngram_rep_penalty=ngram_rep_penalty,
                 ngram_size=ngram_size,
+                window_rep_penalty=window_rep_penalty,
+                rep_window_size=rep_window_size,
+                window_rep_exempt_ids=window_rep_exempt_ids,
                 audio_features=audio_features,
                 audio_attention_mask=audio_attention_mask,
                 precomputed_audio_embeds=precomputed_audio_embeds,

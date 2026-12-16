@@ -50,6 +50,8 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         stitch_max_audio_frames: int | None = None,
         stitch_pause_min_frames: int | None = None,
         stitch_pause_max_frames: int | None = None,
+        allow_extra_mix: bool | None = None,
+        allow_stitch: bool | None = None,
     ) -> None:
         """Initialize the vi-to-en mmBERT dataset.
 
@@ -78,6 +80,10 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
             stitch_max_audio_frames: Maximum 50 Hz audio frames allowed for stitched items.
             stitch_pause_min_frames: Minimum zero-frame pause gap inserted between utterances.
             stitch_pause_max_frames: Maximum zero-frame pause gap inserted between utterances.
+            allow_extra_mix: Optional override enabling ``extra_hf_dataset`` mixing
+                when ``is_train`` is False (e.g. deterministic dev splits).
+            allow_stitch: Optional override enabling multi-utterance stitching
+                when ``is_train`` is False (e.g. deterministic dev splits).
         """
         super().__init__()
         self.args = args
@@ -127,6 +133,12 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
             getattr(args, "stitch_pause_max_frames", 16)
             if stitch_pause_max_frames is None
             else stitch_pause_max_frames
+        )
+        self.allow_extra_mix = (
+            bool(self.is_train) if allow_extra_mix is None else bool(allow_extra_mix)
+        )
+        self.allow_stitch = (
+            bool(self.is_train) if allow_stitch is None else bool(allow_stitch)
         )
         self._epoch = 0
 
@@ -349,7 +361,7 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         """Yield parsed raw items, optionally interleaving primary and extra shards."""
         primary_iter = iter(self._iter_shuffled_rows(self.hf_dataset, rng))
         use_extra = (
-            self.is_train
+            self.allow_extra_mix
             and self.extra_hf_dataset is not None
             and self.extra_data_mix_ratio > 0.0
         )
@@ -409,7 +421,7 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
 
     def _iter_stitched_raw_items(self, raw_items_iter, rng: random.Random):
         """Optionally stitch 2-3 consecutive utterances within frame/token budgets."""
-        do_stitch = self.is_train and (
+        do_stitch = self.allow_stitch and (
             self.stitch_prob_2 > 0.0 or self.stitch_prob_3 > 0.0
         )
         if not do_stitch:
@@ -472,7 +484,12 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         worker_id = worker_info.id if worker_info is not None else 0
         epoch = self._epoch
         self._epoch += 1
-        base_seed = self.seed + worker_id + epoch * 997
+        # Keep non-training (e.g. mixed/stitched dev) streams deterministic across passes.
+        base_seed = (
+            self.seed + worker_id + epoch * 997
+            if self.is_train
+            else self.seed + worker_id
+        )
         rng = random.Random(base_seed)
         worker_cap = self._resolve_worker_sample_cap()
         if worker_cap == 0:
@@ -629,6 +646,32 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
         dev_hf = load_dataset(
             "parquet", data_files=dev_files, streaming=True, split="train"
         )
+        extra_dev_hf = None
+        extra_save_dtype = np.float16
+        extra_dir = getattr(args, "extra_precomputed_data_dir", None) or ""
+        extra_mix_ratio = float(getattr(args, "extra_data_mix_ratio", 0.0) or 0.0)
+        if extra_dir and extra_mix_ratio > 0.0 and os.path.exists(extra_dir):
+            extra_dev_files = sorted(
+                glob.glob(os.path.join(extra_dir, "data", "dev", "*.parquet"))
+                or glob.glob(os.path.join(extra_dir, "dev", "*.parquet"))
+            )
+            if extra_dev_files:
+                extra_meta_path = os.path.join(extra_dir, "metadata.json")
+                if os.path.isfile(extra_meta_path):
+                    with open(extra_meta_path, encoding="utf-8") as f:
+                        extra_meta = json.load(f)
+                    extra_save_dtype = (
+                        np.float16
+                        if extra_meta.get("save_dtype", "float16") == "float16"
+                        else np.float32
+                    )
+                extra_dev_hf = load_dataset(
+                    "parquet",
+                    data_files=extra_dev_files,
+                    streaming=True,
+                    split="train",
+                )
+
         dev_cap = getattr(args, "dev_streaming_size", None)
         max_dataset_samples = getattr(args, "max_dataset_samples", None)
         if dev_cap is not None and max_dataset_samples is not None:
@@ -639,6 +682,11 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
             eval_cap = int(max_dataset_samples)
         else:
             eval_cap = None
+
+        allow_stitch = (
+            float(getattr(args, "stitch_prob_2", 0.0) or 0.0) > 0.0
+            or float(getattr(args, "stitch_prob_3", 0.0) or 0.0) > 0.0
+        )
 
         return StreamingVi2EnMmBertDataset(
             args=args,
@@ -652,6 +700,11 @@ class StreamingVi2EnMmBertDataset(IterableDataset):
             use_train_buffer=False,
             train_buffer_ratio=buf_ratio,
             train_buffer_min=buf_min,
+            extra_hf_dataset=extra_dev_hf,
+            extra_save_dtype=extra_save_dtype,
+            extra_data_mix_ratio=extra_mix_ratio,
+            allow_extra_mix=bool(extra_dev_hf is not None and extra_mix_ratio > 0.0),
+            allow_stitch=allow_stitch,
         )
 
     @staticmethod

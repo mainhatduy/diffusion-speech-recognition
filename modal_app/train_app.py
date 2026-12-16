@@ -2360,6 +2360,15 @@ def eval_checkpoint(
         infer_buffer_ratio=extra_kwargs.get("infer_buffer_ratio"),
         infer_buffer_min=extra_kwargs.get("infer_buffer_min"),
     )
+    duration_buckets = eval_mod.compute_duration_bucket_metrics(
+        details["hyps"],
+        details["refs"],
+        details["audio_durations"],
+        moonshine_frames=details.get("moonshine_frames"),
+        pred_lengths=details["lengths"],
+        ref_lengths=details["ref_lengths"],
+        cut_flags=details["cut_flags"],
+    )
 
     gpu_name, hourly_usd = _detect_runtime_gpu_and_rate()
     elapsed_sec = time.monotonic() - t_start
@@ -2394,6 +2403,7 @@ def eval_checkpoint(
         },
         "dataset_stats": dataset_stats,
         "length_predictor": length_predictor_stats,
+        "duration_buckets": duration_buckets,
         "summary": {"english": summary},
         "details": {"english": details},
         "elapsed_seconds": round(elapsed_sec, 2),
@@ -4021,6 +4031,7 @@ def _push_length_checkpoint_to_hub(
     api = HfApi(token=token)
     for root_file in (
         "config.json",
+        "model_args.json",
         "length_calibration.json",
         "pytorch_model.bin",
         "model.safetensors",

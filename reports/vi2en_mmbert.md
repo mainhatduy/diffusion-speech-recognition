@@ -29,6 +29,18 @@ Evaluation report for offline Vietnamese-to-English (`vi -> en`) discrete diffus
 > Note: `mmBERT-small pilot 10k (oracle)` comes from [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot) (`checkpoint-8000`) evaluated with oracle target length on `1x H100 80GB`. The prior run (`[BOS, <vi_en>]`) used the legacy XLM-R prefix order in `scripts/model-manager/eval_vi2en.py`, which shifted slots `0–1` relative to `StreamingVi2EnMmBertDataset` (`[<vi_en>, BOS]`) and caused 1–3 leading tokens to be dropped. Fixing prefix resolution via `resolve_prefix_tokens()` restores full leading-token alignment (`BLEU-4` norm `12.83 -> 16.24` on 100 samples, `11.56 -> 14.23` on all `10,261` samples, matching `dd_trainer.py`'s `14.2749`). `New Model (predicted)` evaluates [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-pilot-length) (frozen `checkpoint-8000` generator + `3.11M`-param `SyllableLengthPredictor`, dev-calibrated buffer `infer_buffer_ratio=0.20, infer_buffer_min=5`, `length_beam=1`) end-to-end from raw audio on `1x H100 80GB` (`$0.0390` on `n=100`, app `ap-7OAOym2dAL3CbekmOjfbJH`; `$0.2753` on `n=10,261`, app `ap-WPhrDDeH1iOraYrXu1LJqh`). See [`reports/vi2en_mmbert_pilot_10k.md`](vi2en_mmbert_pilot_10k.md) for the length-stage training curve, dev calibration, `n=10,261` comparison, and Modal cost breakdown.
 >
 > **FLEURS Decoding Optimization Update:** For the clean `google/fleurs` (`vi -> en`) benchmark (`validation` `n=361`, blind `test` `n=857`) and discrete-diffusion decoding ablations on `1x L40S`, see [`reports/vi2en_fleurs_decoding_benchmark.md`](vi2en_fleurs_decoding_benchmark.md). Using `best_balanced` (`16` linear steps, `dedup_adjacent`, soft repetition penalties, `T=0.3` annealed, `buf=(0.15,3)`) improves the legacy `n=100` predicted-length benchmark above to **`16.47` norm / `17.35` raw BLEU-4** (`0.000` adjacent repeats, `774.5 tok/s` on L40S) and cuts FLEURS `test` adjacent duplicates by **`98.6%`** (`0.782 -> 0.011`; `best_quality` with `beam=3` reaches `4.90` norm / `4.82` raw BLEU-4 vs `v1` heuristic `3.88 / 2.92`).
+>
+> **v2 Final Milestone (`bridge2x` + Multi-Domain + `2–24s` Stitched `SyllableLengthPredictor`):** See [`reports/vi2en_v2_final_report.md`](vi2en_v2_final_report.md) and [`aiai-laboratory/discrete-diffusion-vi2en-mmbert-v2`](https://huggingface.co/aiai-laboratory/discrete-diffusion-vi2en-mmbert-v2).
+
+## v2 Milestone Summary (`v1` -> `Pilot 10k` -> `v2 Final`)
+
+| Model / Preset | Blind FLEURS `test` (`n=857`) B4 (norm / raw) | Blind FLEURS `test` chrF++ (norm) | FLEURS `test` Len Cov | VietSpeech `n=10,261` B4 / chrF++ | `bs=1` L40S p50 / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `v1` Baseline (`syllable` heuristic) | `3.88 / 2.92` | `29.44` | — | — | `101.9 / 104.4` (eager) |
+| `Pilot 10k` PR #14 `best_balanced` (`beam=1`) | `4.44 / 4.38` | `23.98` | `81.3%` (`buf=(0.20,5)`) | `12.16 / 32.73` (`iter=10`) | `388.5 / 394.2` (eager) |
+| `Pilot 10k` PR #14 `best_quality` (`beam=3`) | `4.90 / 4.82` | `24.54` | `81.3%` (`buf=(0.20,5)`) | — | `393.9 / 404.7` (eager) |
+| **`v2 Final` `v2_best_balanced` (`iter=16, beam=1`)** | **`9.32 / 9.06`** | **`37.92`** | **`98.95%`** (`buf=(0.40,5)`) | `11.60 /` **`35.45`** | **`167.99 / 173.68`** (`compile`) |
+| **`v2 Final` `v2_best_quality` (`iter=24, beam=1`)** | **`9.65 / 9.55`** | **`38.17`** | **`98.95%`** (`buf=(0.40,5)`) | — | — |
 
 ## Metric Definitions
 
